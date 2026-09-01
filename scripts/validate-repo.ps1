@@ -1,0 +1,261 @@
+# WinGet Application Manager - Repository Validation Script
+# This script performs comprehensive validation of the repository structure,
+# syntax checking, and test execution.
+
+[CmdletBinding()]
+param(
+    [switch]$SkipTests,
+    [switch]$SkipFormatCheck,
+    [string]$TestResultOutputPath
+)
+
+$ErrorActionPreference = 'Stop'
+$script:ExitCode = 0
+$script:DetailedOutput = [bool]($PSBoundParameters.ContainsKey('Verbose') -and $PSBoundParameters['Verbose'])
+
+if ([string]::IsNullOrWhiteSpace($TestResultOutputPath)) {
+    $testResultFileName = "winget-app-manager-test-results-$PID-$(Get-Date -Format 'yyyyMMdd-HHmmss').xml"
+    $TestResultOutputPath = Join-Path ([System.IO.Path]::GetTempPath()) $testResultFileName
+}
+
+function Write-Section {
+    param([string]$Message)
+    $line = "=".PadRight(60, "=")
+    Write-Host ""
+    Write-Host $line -ForegroundColor Cyan
+    Write-Host "  $Message" -ForegroundColor Cyan
+    Write-Host $line -ForegroundColor Cyan
+}
+
+function Write-Success {
+    param([string]$Message)
+    Write-Host "[PASS] $Message" -ForegroundColor Green
+}
+
+function Write-Failure {
+    param([string]$Message)
+    Write-Host "[FAIL] $Message" -ForegroundColor Red
+    $script:ExitCode = 1
+}
+
+function Write-WarningMsg {
+    param([string]$Message)
+    Write-Host "[WARN] $Message" -ForegroundColor Yellow
+}
+
+function Test-FileExists {
+    param([string]$Path, [string]$Description)
+    if (Test-Path $Path) {
+        Write-Success "$Description exists"
+        return $true
+    } else {
+        Write-Failure "$Description not found: $Path"
+        return $false
+    }
+}
+
+Write-Section "Repository Structure Validation"
+
+Write-Host "Validating directory structure..."
+$requiredDirs = @(
+    'modules/Core',
+    'modules/Infra',
+    'modules/App',
+    'modules/UI',
+    'modules/Console',
+    'modules/Observability',
+    'modules/Bootstrap',
+    'tests/unit',
+    'tests/integration',
+    'tests/parser',
+    'tests/security',
+    'docs',
+    '.github/workflows'
+)
+
+$dirFailures = 0
+foreach ($dir in $requiredDirs) {
+    if (Test-Path $dir) {
+        Write-Success "Directory exists: $dir"
+    } else {
+        Write-Failure "Missing directory: $dir"
+        $dirFailures++
+    }
+}
+
+if ($dirFailures -gt 0) {
+    Write-Failure "$dirFailures directory validation(s) failed"
+}
+
+Write-Section "Critical Files Validation"
+
+$criticalFiles = @(
+    'winget-gui-manager.ps1',
+    'LICENSE',
+    'README.md',
+    'CONTRIBUTING.md',
+    'PSScriptAnalyzerSettings.psd1',
+    'modules/Core/Types.ps1',
+    'modules/Core/State.ps1',
+    'modules/Core/StateManagement.ps1',
+    'modules/Core/Utilities.ps1',
+    'modules/Core/Config.ps1',
+    'modules/App/Services.ps1',
+    'modules/App/Database.ps1',
+    'modules/App/Security.ps1',
+    'modules/Infra/WinGet.ps1',
+    'modules/Infra/Parser.ps1',
+    'modules/Infra/Persistence.ps1',
+    'modules/Console/Mode.ps1',
+    'modules/Observability/Observability.ps1',
+    'modules/Bootstrap/Bootstrap.ps1',
+    'modules/Bootstrap/EntryPoints.ps1'
+)
+
+$fileFailures = 0
+foreach ($file in $criticalFiles) {
+    if (-not (Test-FileExists -Path $file -Description "Critical file: $file")) {
+        $fileFailures++
+    }
+}
+
+if ($fileFailures -gt 0) {
+    Write-Failure "$fileFailures file validation(s) failed"
+}
+
+Write-Section "PowerShell Syntax Validation"
+
+Write-Host "Checking PowerShell script syntax..."
+$typePreludeFiles = @(
+    'modules/Core/Types.ps1',
+    'modules/Core/StateManagement.ps1'
+)
+foreach ($typePreludeFile in $typePreludeFiles) {
+    if (Test-Path $typePreludeFile) {
+        try {
+            . (Resolve-Path $typePreludeFile)
+        }
+        catch {
+            Write-WarningMsg "Unable to preload type definitions from ${typePreludeFile}: $($_.Exception.Message)"
+        }
+    }
+}
+
+$scriptFiles = Get-ChildItem -Path . -Filter "*.ps1" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch 'tests[\\/]' }
+
+$parseErrors = 0
+foreach ($file in $scriptFiles) {
+    try {
+        $tokens = $null
+        $errors = $null
+        [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+        if ($errors.Count -gt 0) {
+            Write-Failure "Syntax errors in $($file.FullName):"
+            foreach ($err in $errors) {
+                Write-Host "  Line $($err.Extent.StartLineNumber): $($err.Message)" -ForegroundColor Red
+            }
+            $parseErrors++
+        } else {
+            Write-Success "Parsed: $($file.Name)"
+        }
+    }
+    catch {
+        Write-Failure "Failed to parse $($file.FullName): $($_.Exception.Message)"
+        $parseErrors++
+    }
+}
+
+if ($parseErrors -gt 0) {
+    Write-Failure "$parseErrors file(s) had syntax errors"
+} else {
+    Write-Success "All scripts parsed successfully"
+}
+
+Write-Section "ASCII Source Check"
+
+$asciiScript = Join-Path $PSScriptRoot 'Test-AsciiSource.ps1'
+if (Test-Path -LiteralPath $asciiScript) {
+    $asciiViolations = @(& $asciiScript -Path (Join-Path $PSScriptRoot '..') -PassThru)
+    if ($asciiViolations.Count -gt 0) {
+        Write-Failure "$($asciiViolations.Count) non-ASCII occurrence(s) found in PowerShell sources:"
+        foreach ($violation in $asciiViolations) {
+            Write-Host "  $($violation.File):$($violation.Line): $($violation.Text)" -ForegroundColor Red
+        }
+        $script:ExitCode = 1
+    }
+    else {
+        Write-Success "All PowerShell sources are pure ASCII"
+    }
+}
+else {
+    Write-WarningMsg "ASCII source checker not found at $asciiScript"
+}
+
+if (-not $SkipFormatCheck) {
+    Write-Section "Script Analyzer Checks"
+
+    try {
+        Import-Module PSScriptAnalyzer -ErrorAction Stop
+        Write-Host "Running PSScriptAnalyzer..."
+
+        $saResults = Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1 -ErrorAction SilentlyContinue
+
+        if ($saResults) {
+            Write-WarningMsg "Script Analyzer found $($saResults.Count) issue(s)"
+            if ($script:DetailedOutput) {
+                foreach ($result in $saResults) {
+                    Write-Host "  $($result.Severity): $($result.Message) ($($result.ScriptName):$($result.Line))" -ForegroundColor Yellow
+                }
+            }
+        } else {
+            Write-Success "No Script Analyzer issues found"
+        }
+    }
+    catch {
+        Write-WarningMsg "PSScriptAnalyzer not available, skipping"
+    }
+}
+
+if (-not $SkipTests) {
+    Write-Section "Test Suite Execution"
+
+    try {
+        Import-Module Pester -MinimumVersion 5.0 -ErrorAction Stop
+
+        $config = New-PesterConfiguration
+        $config.Run.Path = "$PWD/tests"
+        $config.Output.Verbosity = if ($script:DetailedOutput) { 'Detailed' } else { 'Normal' }
+        $config.Run.Exit = $true
+        $config.TestResult.Enabled = $true
+        $config.TestResult.OutputPath = $TestResultOutputPath
+        $config.TestResult.OutputFormat = 'NUnitXml'
+
+        Write-Host "Running Pester tests..."
+        Write-Host "Writing Pester results to: $TestResultOutputPath"
+        $result = Invoke-Pester -Configuration $config
+
+        if ($result.FailedCount -gt 0) {
+            Write-Failure "Tests failed: $($result.FailedCount) of $($result.TotalCount)"
+            $script:ExitCode = 1
+        } else {
+            Write-Success "All $($result.TotalCount) tests passed"
+        }
+    }
+    catch {
+        Write-WarningMsg "Pester not available or tests failed: $($_.Exception.Message)"
+    }
+}
+
+Write-Section "Validation Summary"
+
+if ($script:ExitCode -eq 0) {
+    Write-Host ""
+    Write-Host "All validations passed successfully!" -ForegroundColor Green
+    Write-Host ""
+} else {
+    Write-Host ""
+    Write-Host "Validation completed with failures. Please review the output above." -ForegroundColor Red
+    Write-Host ""
+}
+
+exit $script:ExitCode

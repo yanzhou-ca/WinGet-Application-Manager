@@ -1,0 +1,13 @@
+# The module integrity manifest (manifest.json) stores SHA256 hashes of the working-tree
+# bytes. Without explicit normalization, core.autocrlf decides line endings per machine,
+# so a checkout on one config produces different bytes -- and Test-ModuleIntegrity refuses
+# to start the app with a hash mismatch. Pin the endings so hashes are reproducible for
+# every clone.
+*.ps1   text eol=crlf
+*.psd1  text eol=crlf
+*.psm1  text eol=crlf
+*.json  text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.md    text eol=lf
+*.yml   text eol=lf

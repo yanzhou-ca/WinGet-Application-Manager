@@ -1,0 +1,2024 @@
+<#
+.SYNOPSIS
+    Resolves a user-supplied file path through the application safe path policy.
+#>
+function Resolve-ApplicationInputPath {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [switch]$AllowDirectory,
+        [switch]$AllowNonExisting
+    )
+
+    if (Get-Command -Name Test-SafePathPolicy -ErrorAction SilentlyContinue) {
+        return Test-SafePathPolicy -Path $Path -AllowDirectory:$AllowDirectory -AllowNonExisting:$AllowNonExisting
+    }
+
+    throw "Security module not loaded: Test-SafePathPolicy is unavailable. Cannot validate path safely."
+}
+
+<#
+.SYNOPSIS
+    Retrieves all installed applications via WinGet.
+.DESCRIPTION
+    Returns a list of all installed applications by querying WinGet. Results are cached and
+    cross-referenced with available updates to indicate which apps have pending updates.
+#>
+function Get-InstalledApplication {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param()
+
+    try {
+        if (-not (Test-CacheExpired) -and $Script:State.AllApplications.Count -gt 0) {
+            Write-Debug "Returning cached installed apps."
+            $cached = @($Script:State.AllApplications.Values | Where-Object { $_.IsInstalled })
+            $safeUserName = ([Environment]::UserName -replace '[^A-Za-z0-9_.-]', '_')
+            $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+            $cacheMutexName = "Local\WinGetAppManager_${safeUserName}_${sessionId}_CacheUpdate"
+            $cacheMutex = [System.Threading.Mutex]::new($false, $cacheMutexName)
+            $cacheMutexAcquired = $false
+            try {
+                $cacheMutexAcquired = $cacheMutex.WaitOne([TimeSpan]::FromMilliseconds(1000))
+                if ($cacheMutexAcquired) {
+                    if (-not $Script:State._CachedUpdateCandidates -or
+                        $Script:State._CachedUpdateCandidates.Timestamp -lt (Get-Date).AddMinutes(-5)) {
+                        Write-Debug "Updating cached update candidates..."
+                        $updateCandidates = Get-AvailableUpdates
+                        $Script:State._CachedUpdateCandidates = @{
+                            Data = $updateCandidates
+                            Timestamp = Get-Date
+                        }
+                    } else {
+                        $updateCandidates = $Script:State._CachedUpdateCandidates.Data
+                    }
+                } else {
+                    # Mutex timeout - use existing cache or empty
+                    $updateCandidates = if ($Script:State._CachedUpdateCandidates) {
+                        $Script:State._CachedUpdateCandidates.Data
+                    } else { @{} }
+                }
+            }
+            finally {
+                if ($cacheMutexAcquired) {
+                    $cacheMutex.ReleaseMutex()
+                }
+                if ($cacheMutex) { $cacheMutex.Dispose() }
+            }
+
+            if ($updateCandidates.Count -gt 0) {
+                $setCachedAppProperty = {
+                    param(
+                        [Parameter(Mandatory)]$Application,
+                        [Parameter(Mandatory)][string]$PropertyName,
+                        [AllowNull()]$Value
+                    )
+
+                    if ($Application.PSObject.Properties[$PropertyName]) {
+                        $Application.$PropertyName = $Value
+                        return
+                    }
+
+                    $Application | Add-Member -MemberType NoteProperty -Name $PropertyName -Value $Value -Force
+                }
+
+                foreach ($app in $cached) {
+                    if ($updateCandidates.ContainsKey($app.PackageId)) {
+                        & $setCachedAppProperty -Application $app -PropertyName 'HasUpdate' -Value $true
+                        & $setCachedAppProperty -Application $app -PropertyName 'AvailableVersion' -Value $updateCandidates[$app.PackageId]
+                        & $setCachedAppProperty -Application $app -PropertyName 'StateLabel' -Value 'Update Available'
+                    }
+                }
+            }
+            return $cached
+        }
+
+        $applications = [System.Collections.Generic.List[ApplicationInfo]]::new()
+
+        Write-Debug "Getting all installed apps..."
+        Write-LogMessage "Discovering installed applications (this may take a moment)..." -Level Info
+        $query = Invoke-WinGetQuery -BaseArgs @('list') -CommandName 'list' -TimeoutKey 'WinGetList' -RetryCount 2
+
+        if ($query.Success) {
+            $parsedApps = $query.Rows
+            Write-Debug "Found $($parsedApps.Count) total installed apps"
+
+            foreach ($pApp in $parsedApps) {
+                try {
+                    if ([string]::IsNullOrWhiteSpace($pApp.Name) -or [string]::IsNullOrWhiteSpace($pApp.Id)) {
+                        continue
+                    }
+
+                    $app = New-ApplicationInfoFromParsedRow -ParsedApp $pApp -MarkAsInstalled $true
+                    if ($app) { $applications.Add($app) }
+                }
+                catch {
+                    Write-Debug "Failed to process app '$($pApp.Name)': $($_.Exception.Message)"
+                }
+            }
+        }
+        else {
+            # Discovery FAILED (winget error/timeout). Return $null to SIGNAL failure -- an empty
+            # array would be indistinguishable from a genuinely empty machine and would let the
+            # database merge wipe all installed apps (I3). Callers coerce $null as appropriate.
+            Write-LogMessage "Failed to list installed applications. Error: $($query.ErrorMessage)" -Level Error
+            return $null
+        }
+
+        Write-LogMessage "Discovered $($applications.Count) installed applications." -Level Success
+        return $applications.ToArray()
+    }
+    catch {
+        Write-LogMessage "Error during application discovery: $($_.Exception.Message)" -Level Error
+        return $null
+    }
+
+}
+
+<#
+.SYNOPSIS
+    Gets available application updates from WinGet.
+.DESCRIPTION
+    Queries WinGet for applications that have upgrades available. Returns a hashtable
+    mapping package IDs to their available version strings.
+#>
+function Get-AvailableUpdates {
+    [CmdletBinding()]
+    [OutputType([System.Collections.Hashtable])]
+    param()
+
+    try {
+        $query = Invoke-WinGetQuery -BaseArgs @('list', '--upgrade-available') -CommandName 'list' -TimeoutKey 'WinGetList' -RetryCount 2
+
+        if (-not $query.Success) {
+            if ($query.ErrorMessage -match "No applicable update found|No installed package found matching input criteria") {
+                Write-LogMessage "No application updates available." -Level Info
+                return @{}
+            }
+            Write-LogMessage "Failed to check for updates." -Level Error
+            return @{}
+        }
+
+        $parsedUpdates = $query.Rows
+        $updates = @{}
+
+        foreach ($pUpdate in $parsedUpdates) {
+            if ($pUpdate.PSObject.Properties['Id'] -and $pUpdate.Id -and
+                $pUpdate.PSObject.Properties['Available'] -and $pUpdate.Available) {
+
+                $packageId = $pUpdate.Id.Trim()
+
+                $source = "unknown"
+                if ($pUpdate.PSObject.Properties['Source'] -and $pUpdate.Source) {
+                    $source = $pUpdate.Source.Trim().ToLower()
+                }
+
+                if (-not (Test-ValidWinGetPackage -PackageId $packageId -Source $source)) {
+                    Write-Debug "Skipping invalid update package: $packageId from $source"
+                    continue
+                }
+
+                if (-not [string]::IsNullOrWhiteSpace($packageId)) {
+                    $updates[$packageId] = $pUpdate.Available.Trim()
+                    Write-Debug "Update available for $packageId : $($pUpdate.Available) (source: $source)"
+                }
+            }
+        }
+
+        if ($updates.Count -gt 0) {
+            Write-LogMessage "Found $($updates.Count) available updates." -Level Info
+        }
+        else {
+            Write-LogMessage "No application updates available." -Level Info
+        }
+
+        return $updates
+    }
+    catch {
+        Write-LogMessage "Error checking for updates: $($_.Exception.Message)" -Level Error
+        return @{}
+    }
+
+}
+
+<#
+.SYNOPSIS
+    Searches for applications in WinGet repositories.
+.DESCRIPTION
+    Performs a WinGet search query and returns matching applications as ApplicationInfo objects.
+    Supports pagination via the Offset and MaxResults parameters.
+.PARAMETER SearchTerm
+    The search query string to match against package names and IDs.
+.PARAMETER Offset
+    The number of results to skip before returning results (for pagination).
+.PARAMETER MaxResults
+    The maximum number of results to return from the search.
+#>
+function Search-WinGetApplications {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param(
+        [Parameter(Mandatory)][string]$SearchTerm,
+        [int]$Offset = 0,
+        [int]$MaxResults = 500
+    )
+
+    try {
+        Write-LogMessage "Searching for '$SearchTerm' via WinGet..." -Level Info
+
+        # Limit search results to prevent UI slowdown with very large result sets.
+        # Value can be overridden through env var WINGETAPP_SEARCH_MAX_RESULTS.
+        $maxResultsEnv = [Environment]::GetEnvironmentVariable('WINGETAPP_SEARCH_MAX_RESULTS')
+        if (-not [string]::IsNullOrWhiteSpace($maxResultsEnv)) {
+            $tmpMax = 0
+            if ([int]::TryParse($maxResultsEnv, [ref]$tmpMax) -and $tmpMax -gt 0) {
+                if ($tmpMax -gt 2000) { $tmpMax = 2000 }
+                $maxResults = $tmpMax
+            }
+        }
+
+        if ($Offset -lt 0) { $Offset = 0 }
+        if ($MaxResults -lt 1) { $MaxResults = 1 }
+
+        $countLimit = [Math]::Min([Math]::Max($Offset + $MaxResults, $MaxResults), 2000)
+        $searchArgs = @('search', '--query', $SearchTerm, '--count', [string]$countLimit)
+        $query = Invoke-WinGetQuery -BaseArgs $searchArgs -CommandName 'search' -TimeoutKey 'WinGetSearch' -RetryCount 1
+
+        if (-not $query.Success) {
+            if ($query.ErrorMessage -match "No package found matching input criteria") {
+                Write-LogMessage "No applications found matching '$SearchTerm'." -Level Info
+                return @()
+            }
+            Write-LogMessage "Search failed." -Level Error
+            return @()
+        }
+
+        $parsedApps = @($query.Rows)
+        $applications = [System.Collections.Generic.List[ApplicationInfo]]::new()
+
+        $totalResults = $parsedApps.Count
+        $hasMoreResults = ($Offset + $MaxResults) -lt $totalResults
+
+        # If offset exceeds total, return empty with metadata
+        if ($Offset -ge $totalResults) {
+            Write-LogMessage "Search pagination: offset $Offset exceeds total results $totalResults." -Level Info
+            return @()
+        }
+
+        $pagedApps = @($parsedApps | Select-Object -Skip $Offset -First $MaxResults)
+        $resultCount = 0
+
+        foreach ($pApp in $pagedApps) {
+            try {
+                if ([string]::IsNullOrWhiteSpace($pApp.Name) -or [string]::IsNullOrWhiteSpace($pApp.Id)) {
+                    continue
+                }
+
+                $app = New-ApplicationInfoFromParsedRow -ParsedApp $pApp -MarkAsInstalled $false
+                if (-not $app) { continue }
+
+                $packageId = $app.PackageId
+                $appName = $app.Name
+
+                # Cross-reference with installed apps database
+                $installedApp = $null
+                if ($Script:State.AllApplications.ContainsKey($packageId)) {
+                    $installedApp = $Script:State.AllApplications[$packageId]
+                }
+
+                if ($installedApp) {
+                    $app.IsInstalled = $true
+                    $app.CurrentVersion = $installedApp.CurrentVersion
+                    $app.Publisher = $installedApp.Publisher
+                    $app.IsInMyList = $installedApp.IsInMyList
+
+                    if ($app.AvailableVersion -ne "Unknown" -and
+                        $app.CurrentVersion -ne "Unknown" -and
+                        $app.AvailableVersion -ne $app.CurrentVersion) {
+                        $app.HasUpdate = $true
+                    }
+                    # Running inside a background job -- objects are live here (before serialization).
+                    $app.UpdateComputedProperties()
+                }
+
+                $applications.Add($app)
+                $resultCount++
+                Write-Debug "Added search result: $appName ($packageId) from $($app.Source)"
+            }
+            catch {
+                Write-Debug "Error processing search result '$($pApp.Name)': $($_.Exception.Message)"
+            }
+        }
+
+        if ($hasMoreResults) {
+            Write-LogMessage "Showing $MaxResults result(s) starting at offset $Offset of $($parsedApps.Count) total results." -Level Info
+        }
+
+        Write-LogMessage "Found $($applications.Count) search results for '$SearchTerm'." -Level Success
+        return $applications.ToArray()
+    }
+    catch {
+        Write-LogMessage "Error searching applications: $($_.Exception.Message)" -Level Error
+        return @()
+    }
+
+}
+
+<#
+.SYNOPSIS
+    Filters applications eligible for install or uninstall operations.
+.DESCRIPTION
+    Takes a list of applications and filters them based on the operation type. For Install,
+    returns apps that are not installed or have updates available. For Uninstall, returns
+    only currently installed apps.
+.PARAMETER Applications
+    The array of ApplicationInfo objects to filter.
+.PARAMETER OperationType
+    The type of operation: either "Install" or "Uninstall".
+#>
+function Get-EligibleApplicationsForOperation {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param(
+        [Parameter(Mandatory)][ApplicationInfo[]]$Applications,
+        [Parameter(Mandatory)][ValidateSet("Install", "Uninstall")][string]$OperationType
+    )
+
+    switch ($OperationType) {
+        "Install" { return @($Applications | Where-Object { -not $_.IsInstalled -or $_.HasUpdate }) }
+        "Uninstall" { return @($Applications | Where-Object { $_.IsInstalled }) }
+    }
+
+    return @()
+
+}
+
+<#
+.SYNOPSIS
+    Builds WinGet command arguments for an application operation.
+.DESCRIPTION
+    Constructs the appropriate WinGet CLI arguments for installing or uninstalling an application.
+    Handles upgrade scenarios when an installed app has an available update.
+.PARAMETER Application
+    The ApplicationInfo object representing the target application.
+.PARAMETER OperationType
+    The operation to perform: "Install" or "Uninstall".
+#>
+function Get-ApplicationOperationArguments {
+    [CmdletBinding()]
+    param(
+        # [object] not [ApplicationInfo]: bulk operations marshal apps across a runspace boundary as
+        # plain property bags, and PowerShell classes are per-runspace types (A-C2). Only properties
+        # are read (PackageId, IsInstalled, HasUpdate, DesiredVersion), so a bag binds fine.
+        [Parameter(Mandatory)][object]$Application,
+        [Parameter(Mandatory)][ValidateSet("Install", "Uninstall")][string]$OperationType
+    )
+
+    $operationArgs = [System.Collections.Generic.List[string]]::new()
+
+    $isUpgrade = $Application.IsInstalled -and $Application.HasUpdate
+    if ($OperationType -eq 'Install' -and $isUpgrade) {
+        $operationArgs.Add('upgrade')
+    } else {
+        $operationArgs.Add($OperationType.ToLower())
+    }
+
+    $operationArgs.Add('--id')
+    $operationArgs.Add($Application.PackageId)
+    $operationArgs.Add('--exact')
+
+    if ($OperationType -eq 'Install') {
+        $versionToUse = $null
+        if (Get-Command -Name Get-PinnedVersion -ErrorAction SilentlyContinue) {
+            $versionToUse = Get-PinnedVersion -PackageId $Application.PackageId
+        }
+        if ([string]::IsNullOrWhiteSpace($versionToUse) -and -not [string]::IsNullOrWhiteSpace($Application.DesiredVersion)) {
+            $versionToUse = $Application.DesiredVersion.Trim()
+        }
+        if (-not [string]::IsNullOrWhiteSpace($versionToUse)) {
+            $operationArgs.Add('--version')
+            $operationArgs.Add($versionToUse)
+        }
+    }
+
+    $operationArgs.Add('--silent')
+    $operationArgs.Add('--disable-interactivity')
+    return $operationArgs.ToArray()
+
+}
+
+<#
+.SYNOPSIS
+    Executes an install or uninstall operation for an application.
+.DESCRIPTION
+    Invokes WinGet to perform the specified operation on an application. A repair retry is
+    only attempted when deployment policy explicitly allows repair fallback.
+.PARAMETER Application
+    The ApplicationInfo object representing the target application.
+.PARAMETER OperationType
+    The operation to perform: "Install" or "Uninstall".
+.PARAMETER RetryCount
+    The number of times to retry the operation on failure.
+.PARAMETER ProgressState
+    A hashtable for tracking operation progress.
+#>
+function Invoke-ApplicationOperation {
+    [CmdletBinding()]
+    param(
+        # [object] not [ApplicationInfo]: see Get-ApplicationOperationArguments -- bulk ops pass a
+        # cross-runspace property bag (A-C2). Only properties are read here.
+        [Parameter(Mandatory)][object]$Application,
+        [Parameter(Mandatory)][ValidateSet('Install', 'Uninstall')][string]$OperationType,
+        [int]$RetryCount = 1,
+        [hashtable]$ProgressState
+    )
+
+    $baseArgs = Get-ApplicationOperationArguments -Application $Application -OperationType $OperationType
+    $commandName = $OperationType.ToLower()
+    $finalArgs = Get-WinGetArguments -BaseArgs $baseArgs -CommandName $commandName
+    $installTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 300
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $installTimeout -RetryCount $RetryCount -RetryDelaySeconds 2 -ProgressState $ProgressState
+    $stopwatch.Stop()
+
+    $allowRepairFallback = $false
+    if (Get-Command -Name Get-DeploymentPolicy -ErrorAction SilentlyContinue) {
+        try {
+            $policy = Get-DeploymentPolicy
+            $allowRepairFallback = [bool]$policy.AllowRepairFallback
+        }
+        catch {
+            Write-Debug "Unable to read repair fallback policy: $($_.Exception.Message)"
+        }
+    }
+
+    if ((-not $result.Success) -and ($OperationType -eq 'Install') -and $allowRepairFallback) {
+        Write-LogMessage ('Install failed for ' + $Application.Name + ' - attempting repair as fallback...') -Level Warning
+        $repairResult = Invoke-ApplicationRepair -Application $Application
+
+        if ($repairResult.Success) {
+            $retryArgs = $finalArgs
+            $performedOperation = $OperationType
+
+            if ($Application.HasUpdate -and $Application.IsInstalled) {
+                Write-Debug 'Using upgrade command after repair'
+                $retryArgs = Get-WinGetArguments -BaseArgs @('upgrade', '--id', $Application.PackageId, '--exact', '--silent', '--disable-interactivity') -CommandName 'upgrade'
+                $performedOperation = 'Upgrade'
+            }
+
+            $stopwatch.Restart()
+            $retryResult = Invoke-WinGetCommand -Arguments $retryArgs -TimeoutSeconds $installTimeout -RetryCount 0 -ProgressState $ProgressState
+            $stopwatch.Stop()
+
+            if ($retryResult.Success) {
+                Write-LogMessage ('Repair succeeded - ' + $Application.Name + ' is now installed.') -Level Success
+                return [PSCustomObject]@{
+                    Name         = $Application.Name
+                    PackageId    = $Application.PackageId
+                    Operation    = $performedOperation
+                    Success      = $true
+                    ExitCode     = 0
+                    DurationMs   = $stopwatch.ElapsedMilliseconds
+                    ErrorMessage = ''
+                    Repaired     = $true
+                }
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Name         = $Application.Name
+        PackageId    = $Application.PackageId
+        Operation    = $OperationType
+        Success      = [bool]$result.Success
+        ExitCode     = $result.ExitCode
+        DurationMs   = $stopwatch.ElapsedMilliseconds
+        ErrorMessage = $result.ErrorMessage
+    }
+}
+
+<#
+.SYNOPSIS
+    Gets detailed information for a specific application package.
+.DESCRIPTION
+    Retrieves comprehensive details about a WinGet package including version, publisher,
+    description, homepage, license, and installer information.
+.PARAMETER PackageId
+    The unique package identifier.
+.PARAMETER Version
+    Optional specific version to retrieve details for.
+.PARAMETER Source
+    Optional WinGet source to query.
+#>
+function Get-ApplicationDetails {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$PackageId,
+        [string]$Version,
+        [string]$Source
+    )
+
+    try {
+        Write-Debug "Getting details for package: $PackageId"
+        $wingetArgs = @('show', '--id', $PackageId, '--exact')
+
+        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+            $wingetArgs += @('--version', $Version)
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+            $wingetArgs += @('--source', $Source)
+        }
+
+        $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'show'
+        $timeoutSeconds = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetSearch' -FallbackSeconds 90
+        $query = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $timeoutSeconds -RetryCount 1
+
+        if (-not $query.Success) {
+            Write-LogMessage "Failed to get details for '$PackageId': $($query.ErrorMessage)" -Level Error
+            return $null
+        }
+
+        $details = [ApplicationDetails]::new($PackageId)
+        $rows = ConvertFrom-WinGetKeyValueOutput -RawText $query.Output
+
+        foreach ($row in $rows) {
+            $normalizedKey = if ($row.PSObject.Properties['Key']) { $row.Key.Trim() } elseif ($row.PSObject.Properties['Property']) { $row.Property.Trim() } else { continue }
+            $normalizedValue = if ($row.PSObject.Properties['Value']) { $row.Value.Trim() } elseif ($row.PSObject.Properties['Data']) { $row.Data.Trim() } else { continue }
+
+            switch -Regex ($normalizedKey) {
+                '^Name$|^Found$|^Installer$' {
+                    if ([string]::IsNullOrWhiteSpace($details.Name) -and $normalizedValue.Length -lt 200) {
+                        $details.Name = $normalizedValue
+                    }
+                }
+                '^Version$|^Package Version$' {
+                    if ([string]::IsNullOrWhiteSpace($details.Version)) {
+                        $details.Version = $normalizedValue
+                    }
+                }
+                '^Publisher$|^Published By$' {
+                    if ([string]::IsNullOrWhiteSpace($details.Publisher)) {
+                        $details.Publisher = $normalizedValue
+                    }
+                }
+                '^Publisher Url$|^Publisher URL$' {
+                    if ([string]::IsNullOrWhiteSpace($details.PublisherUrl)) {
+                        $details.PublisherUrl = $normalizedValue
+                    }
+                }
+                '^Description$|^Notes$' {
+                    if ([string]::IsNullOrWhiteSpace($details.Description)) {
+                        $details.Description = $normalizedValue
+                    }
+                }
+                '^Homepage$|^Url$|^Website$' {
+                    if ([string]::IsNullOrWhiteSpace($details.Homepage)) {
+                        $details.Homepage = $normalizedValue
+                    }
+                }
+                '^License$|^Licence$' {
+                    if ([string]::IsNullOrWhiteSpace($details.License)) {
+                        $details.License = $normalizedValue
+                    }
+                }
+                '^License Url$|^License URL$' {
+                    if ([string]::IsNullOrWhiteSpace($details.LicenseUrl)) {
+                        $details.LicenseUrl = $normalizedValue
+                    }
+                }
+                '^Privacy Url$|^Privacy URL$' {
+                    if ([string]::IsNullOrWhiteSpace($details.PrivacyUrl)) {
+                        $details.PrivacyUrl = $normalizedValue
+                    }
+                }
+                '^Moniker$|^App Moniker$' {
+                    if ([string]::IsNullOrWhiteSpace($details.Moniker)) {
+                        $details.Moniker = $normalizedValue
+                    }
+                }
+                '^Installer Type$|^Type$' {
+                    if ([string]::IsNullOrWhiteSpace($details.InstallerType)) {
+                        $details.InstallerType = $normalizedValue
+                    }
+                }
+                '^Installer Url$|^Download Url$|^Installer URL$' {
+                    if ([string]::IsNullOrWhiteSpace($details.InstallerUrl)) {
+                        $details.InstallerUrl = $normalizedValue
+                    }
+                }
+                '^Installer Sha256$|^Sha256$' {
+                    if ([string]::IsNullOrWhiteSpace($details.InstallerSha256)) {
+                        $details.InstallerSha256 = $normalizedValue
+                    }
+                }
+                '^Release Date$|^Published$|^Released$' {
+                    if ($details.ReleaseDate -eq [datetime]::MinValue) {
+                        $releaseDate = [datetime]::MinValue
+                        if ([datetime]::TryParse($normalizedValue, [ref]$releaseDate)) {
+                            $details.ReleaseDate = $releaseDate
+                        }
+                    }
+                }
+                '^Dependencies$|^Requires$' {
+                    if ($details.Dependencies.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($normalizedValue)) {
+                        $details.Dependencies = $normalizedValue -split '[,;]' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+                    }
+                }
+                '^Available Versions$|^Versions$' {
+                    if ($details.AvailableVersions.Count -eq 0 -and -not [string]::IsNullOrWhiteSpace($normalizedValue)) {
+                        $details.AvailableVersions = $normalizedValue -split ',' | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
+                    }
+                }
+                '^Source$' {
+                    if ([string]::IsNullOrWhiteSpace($details.Source)) {
+                        $details.Source = $normalizedValue
+                    }
+                }
+                '^Offline Distribution Supported$|^Offline$|^Portable$' {
+                    $details.OfflineDistributionSupported = $normalizedValue -match 'Yes|True|Supported'
+                }
+            }
+        }
+
+        Write-Debug "Retrieved details for '$PackageId': Version=$($details.Version), Publisher=$($details.Publisher)"
+        return $details
+
+    }
+    catch {
+        Write-LogMessage "Error getting application details: $($_.Exception.Message)" -Level Error
+        return $null
+    }
+}
+
+<#
+.SYNOPSIS
+    Gets available versions for a specific package.
+.DESCRIPTION
+    Returns a list of all available versions for a given package ID from WinGet.
+.PARAMETER PackageId
+    The unique package identifier.
+.PARAMETER Source
+    Optional WinGet source to query.
+#>
+function Get-ApplicationVersions {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param(
+        [Parameter(Mandatory)][string]$PackageId,
+        [string]$Source
+    )
+
+    try {
+        $wingetArgs = @('show', '--id', $PackageId, '--exact', '--versions')
+
+        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+            $wingetArgs += @('--source', $Source)
+        }
+
+        $query = Invoke-WinGetQuery -BaseArgs $wingetArgs -CommandName 'show' -TimeoutKey 'WinGetSearch' -RetryCount 1
+
+        if (-not $query.Success) {
+            Write-LogMessage "Failed to get versions for '$PackageId': $($query.ErrorMessage)" -Level Error
+            return @()
+        }
+
+        $versions = @()
+        foreach ($row in $query.Rows) {
+            $value = if ($row.PSObject.Properties['Value']) { $row.Value.Trim() }
+                     elseif ($row.PSObject.Properties['Data']) { $row.Data.Trim() }
+                     elseif ($row.PSObject.Properties['Version']) { $row.Version.Trim() }
+                     else { continue }
+
+            if (-not [string]::IsNullOrWhiteSpace($value) -and $value -notmatch 'Found|Available|Name') {
+                $versions += $value
+            }
+        }
+
+        return $versions
+
+    }
+    catch {
+        Write-LogMessage "Error getting application versions: $($_.Exception.Message)" -Level Error
+        return @()
+    }
+}
+
+<#
+.SYNOPSIS
+    Lists all configured WinGet package sources.
+.DESCRIPTION
+    Returns an array of WinGetSource objects representing all configured package sources
+    in the WinGet repository.
+#>
+function Get-WinGetSources {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param()
+
+    try {
+        Write-Debug "Listing WinGet sources"
+        $query = Invoke-WinGetQuery -BaseArgs @('source', 'list') -CommandName 'source' -TimeoutKey 'WinGetList' -RetryCount 1
+
+        if (-not $query.Success) {
+            $errMsg = "Failed to list sources: $($query.ErrorMessage)"
+            Write-LogMessage -Message $errMsg -Level Error -StatusMessage "Warning: Could not load WinGet sources."
+            return @()
+        }
+
+        $sources = [System.Collections.Generic.List[WinGetSource]]::new()
+
+        foreach ($row in $query.Rows) {
+            try {
+                $source = [WinGetSource]::new('')
+
+                if ($row.PSObject.Properties['Name']) { $source.Name = $row.Name.Trim() }
+                elseif ($row.PSObject.Properties['Property']) { $source.Name = $row.Property.Trim() }
+                else { continue }
+
+                if ($row.PSObject.Properties['Argument']) { $source.Argument = $row.Argument.Trim() }
+                if ($row.PSObject.Properties['Explicit']) {
+                    $source.Explicit = $row.Explicit -eq 'true' -or $row.Explicit -eq 'True'
+                }
+                if ($row.PSObject.Properties['Type']) { $source.Type = $row.Type.Trim() }
+
+                if ($source.Name) {
+                    $sources.Add($source)
+                    Write-Debug "Found source: $($source.Name)"
+                }
+            }
+            catch {
+                Write-Debug "Error parsing source row: $($_.Exception.Message)"
+            }
+        }
+
+        Write-LogMessage "Found $($sources.Count) WinGet sources" -Level Info
+        return $sources.ToArray()
+
+    }
+    catch {
+        Write-LogMessage "Error listing WinGet sources: $($_.Exception.Message)" -Level Error
+        return @()
+    }
+}
+
+<#
+.SYNOPSIS
+    Updates WinGet package sources.
+.DESCRIPTION
+    Triggers a source update operation in WinGet. If a source name is provided, only that
+    source is updated; otherwise all sources are updated.
+.PARAMETER Name
+    Optional name of a specific source to update.
+#>
+function Update-WinGetSource {
+    [CmdletBinding()]
+    param(
+        [string]$Name
+    )
+
+    try {
+        $wingetArgs = if ([string]::IsNullOrWhiteSpace($Name)) {
+            @('source', 'update')
+        } else {
+            @('source', 'update', '--name', $Name)
+        }
+
+        $sourceDesc = if ($Name) { " ($Name)" } else { "" }
+        Write-LogMessage "Updating WinGet source$sourceDesc..." -Level Info
+        $result = Invoke-WinGetCommand -Arguments (Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'source') -TimeoutSeconds 120 -RetryCount 1 -RetryDelaySeconds 2
+
+        if ($result.Success) {
+            Write-LogMessage "Source update completed successfully" -Level Success
+        } else {
+            Write-LogMessage "Source update failed: $($result.ErrorMessage)" -Level Error
+        }
+
+        return $result.Success
+
+    }
+    catch {
+        Write-LogMessage "Error updating WinGet source: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+<#
+.SYNOPSIS
+    Gets detailed information about a specific WinGet source.
+.DESCRIPTION
+    Retrieves detailed properties for a named package source including type, argument,
+    data, identifier, trust level, and update timestamp.
+.PARAMETER Name
+    The name of the source to retrieve details for.
+#>
+function Get-WinGetSourceDetails {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Name
+    )
+
+    try {
+        $wingetArgs = @('source', 'list', '--name', $Name)
+        $query = Invoke-WinGetQuery -BaseArgs $wingetArgs -CommandName 'source' -TimeoutKey 'WinGetList' -RetryCount 1
+
+        if (-not $query.Success) {
+            Write-LogMessage "Failed to get source details for '$Name': $($query.ErrorMessage)" -Level Error
+            return $null
+        }
+
+        $source = [WinGetSource]::new($Name)
+
+        foreach ($row in $query.Rows) {
+            $key = if ($row.PSObject.Properties['Field']) { $row.Field.Trim() }
+                    elseif ($row.PSObject.Properties['Property']) { $row.Property.Trim() }
+                    else { continue }
+            $value = if ($row.PSObject.Properties['Value']) { $row.Value.Trim() }
+                      elseif ($row.PSObject.Properties['Data']) { $row.Data.Trim() }
+                      else { continue }
+
+            switch ($key) {
+                'Name' { $source.Name = $value }
+                'Type' { $source.Type = $value }
+                'Argument' { $source.Argument = $value }
+                'Data' { $source.Data = $value }
+                'Identifier' { $source.Identifier = $value }
+                'Trust Level' { $source.TrustLevel = $value }
+                'Explicit' { $source.Explicit = $value -eq 'True' }
+                'Updated' {
+                    $parsed = [datetime]::TryParse($value, [ref]([datetime]::Now))
+                    if ($parsed) { $source.Updated = $parsed }
+                }
+            }
+        }
+
+        return $source
+
+    }
+    catch {
+        Write-LogMessage "Error getting source details: $($_.Exception.Message)" -Level Error
+        return $null
+    }
+}
+
+<#
+.SYNOPSIS
+    Downloads an application's installer to a local directory.
+.DESCRIPTION
+    Retrieves the installer for a specified application using WinGet download command.
+    Supports specifying version, architecture, scope, installer type, and destination.
+.PARAMETER Application
+    The ApplicationInfo object representing the target application.
+.PARAMETER Destination
+    Optional destination directory for the downloaded installer.
+.PARAMETER Version
+    Optional specific version to download.
+.PARAMETER Architecture
+    Optional target architecture (e.g., x64, x86).
+.PARAMETER Scope
+    Optional installation scope (user or machine).
+.PARAMETER InstallerType
+    Optional preferred installer type.
+.PARAMETER SkipLicense
+    Switch to skip license acceptance during download.
+#>
+function Save-ApplicationInstaller {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ApplicationInfo]$Application,
+        [string]$Destination,
+        [string]$Version,
+        [string]$Architecture,
+        [string]$Scope,
+        [string]$InstallerType,
+        [switch]$SkipLicense
+    )
+
+    try {
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('download')
+        $wingetArgs.Add('--id')
+        $wingetArgs.Add($Application.PackageId)
+
+        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+            $wingetArgs.Add('--version')
+            $wingetArgs.Add($Version)
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Architecture)) {
+            $wingetArgs.Add('--architecture')
+            $wingetArgs.Add($Architecture)
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Scope)) {
+            $wingetArgs.Add('--scope')
+            $wingetArgs.Add($Scope)
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($InstallerType)) {
+            $wingetArgs.Add('--installer-type')
+            $wingetArgs.Add($InstallerType)
+        }
+
+        if ($SkipLicense) {
+            $wingetArgs.Add('--skip-license')
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Destination)) {
+            $wingetArgs.Add('--download-directory')
+            $wingetArgs.Add($Destination)
+        }
+
+        Write-LogMessage "Downloading installer for $($Application.Name)..." -Level Info
+
+        $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs.ToArray() -CommandName 'download'
+        $downloadTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 300
+        $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $downloadTimeout -RetryCount 1 -RetryDelaySeconds 2
+
+        if ($result.Success) {
+            Write-LogMessage "Download completed for $($Application.Name)" -Level Success
+
+            $downloadPath = $Destination
+            if ([string]::IsNullOrWhiteSpace($downloadPath)) {
+                $downloadPath = [Environment]::GetFolderPath('UserProfile') + '\Downloads'
+            }
+
+            return [PSCustomObject]@{
+                PackageId = $Application.PackageId
+                Name = $Application.Name
+                Success = $true
+                ExitCode = $result.ExitCode
+                Destination = $downloadPath
+                Output = $result.Output
+                ErrorMessage = ""
+            }
+        } else {
+            Write-LogMessage "Download failed for $($Application.Name): $($result.ErrorMessage)" -Level Error
+            return [PSCustomObject]@{
+                PackageId = $Application.PackageId
+                Name = $Application.Name
+                Success = $false
+                ExitCode = $result.ExitCode
+                Destination = $null
+                Output = $null
+                ErrorMessage = $result.ErrorMessage
+            }
+        }
+
+    }
+    catch {
+        Write-LogMessage "Error downloading installer: $($_.Exception.Message)" -Level Error
+        return [PSCustomObject]@{
+            PackageId = $Application.PackageId
+            Name = $Application.Name
+            Success = $false
+            ExitCode = -1
+            Destination = $null
+            Output = $null
+            ErrorMessage = $_.Exception.Message
+        }
+    }
+}
+
+<#
+.SYNOPSIS
+    Exports installed packages to WinGet's native JSON format.
+.DESCRIPTION
+    Creates a JSON export file containing all installed packages in WinGet's native
+    format. The export can be used for backup or migration purposes.
+.PARAMETER FilePath
+    The output path for the export file.
+.PARAMETER IncludeVersions
+    Switch to include specific versions in the export.
+.PARAMETER Source
+    Optional specific source to export from.
+#>
+function Export-WinGetNativeFormat {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [switch]$IncludeVersions,
+        [string]$Source
+    )
+
+    try {
+        if (Get-Command Test-SafePathPolicy -ErrorAction SilentlyContinue) {
+            $FilePath = Test-SafePathPolicy -Path $FilePath -AllowNonExisting
+        }
+
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('export')
+        $wingetArgs.Add('--output')
+        $wingetArgs.Add($FilePath)
+
+        if ($IncludeVersions) {
+            $wingetArgs.Add('--include-versions')
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+            $wingetArgs.Add('--source')
+            $wingetArgs.Add($Source)
+        }
+
+        Write-LogMessage "Exporting installed packages to native Winget format..." -Level Info
+        $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs.ToArray() -CommandName 'export'
+        $exportTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetList' -FallbackSeconds 180
+        $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $exportTimeout -RetryCount 1 -RetryDelaySeconds 2
+
+        if ($result.Success) {
+            Write-LogMessage "Export completed successfully to '$FilePath'" -Level Success
+        } else {
+            Write-LogMessage "Export failed: $($result.ErrorMessage)" -Level Error
+        }
+
+        return $result.Success
+
+    }
+    catch {
+        Write-LogMessage "Error exporting packages: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Get-WinGetImportPackageCount {
+    [CmdletBinding()]
+    [OutputType([System.Int32])]
+    param([Parameter(Mandatory)][string]$FilePath)
+
+    try {
+        $content = Get-Content -LiteralPath $FilePath -Raw -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($content)) {
+            return 0
+        }
+
+        $manifest = $content | ConvertFrom-Json -ErrorAction Stop
+        $count = 0
+
+        if ($manifest.PSObject.Properties['Sources'] -and $null -ne $manifest.Sources) {
+            foreach ($source in @($manifest.Sources)) {
+                if ($source.PSObject.Properties['Packages'] -and $null -ne $source.Packages) {
+                    $count += @($source.Packages).Count
+                }
+            }
+        }
+        elseif ($manifest.PSObject.Properties['Packages'] -and $null -ne $manifest.Packages) {
+            $count += @($manifest.Packages).Count
+        }
+
+        return $count
+    }
+    catch {
+        Write-Debug "Unable to count packages in WinGet import file '$FilePath': $($_.Exception.Message)"
+        return 0
+    }
+}
+
+<#
+.SYNOPSIS
+    Imports packages from a WinGet export file.
+.DESCRIPTION
+    Installs multiple packages from a previously exported WinGet JSON file.
+.PARAMETER FilePath
+    The path to the import file containing package specifications.
+#>
+function Import-WinGetPackages {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath
+    )
+
+    try {
+        if (Get-Command Test-SafePathPolicy -ErrorAction SilentlyContinue) {
+            $FilePath = Test-SafePathPolicy -Path $FilePath -AllowNonExisting
+        }
+
+        if (-not (Test-Path -LiteralPath $FilePath)) {
+            Write-LogMessage "Import file not found: '$FilePath'" -Level Error
+            return [PSCustomObject]@{
+                Success = $false
+                ExitCode = -1
+                InstalledCount = 0
+                FailedCount = 0
+                Output = ''
+                ErrorMessage = "File not found"
+            }
+        }
+
+        $packageCount = Get-WinGetImportPackageCount -FilePath $FilePath
+        $wingetArgs = @('import', '--import-file', $FilePath)
+
+        Write-LogMessage "Importing packages from '$FilePath'..." -Level Info
+        $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'import'
+        $importTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 600
+        $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $importTimeout -RetryCount 1 -RetryDelaySeconds 5
+
+        if ($result.Success) {
+            Write-LogMessage "Import completed successfully" -Level Success
+        } else {
+            Write-LogMessage "Import failed: $($result.ErrorMessage)" -Level Error
+        }
+
+        return [PSCustomObject]@{
+            Success = $result.Success
+            ExitCode = $result.ExitCode
+            InstalledCount = if ($result.Success) { $packageCount } else { 0 }
+            FailedCount = if ($result.Success) { 0 } else { $packageCount }
+            Output = $result.Output
+            ErrorMessage = $result.ErrorMessage
+        }
+
+    }
+    catch {
+        Write-LogMessage "Error importing packages: $($_.Exception.Message)" -Level Error
+        return [PSCustomObject]@{
+            Success = $false
+            ExitCode = -1
+            InstalledCount = 0
+            FailedCount = 0
+            Output = ''
+            ErrorMessage = $_.Exception.Message
+        }
+    }
+}
+
+
+
+<#
+.SYNOPSIS
+    Reads and validates a WinGet configuration file.
+.DESCRIPTION
+    Loads a YAML configuration file and validates it against WinGet's configuration
+    schema. Returns a WinGetConfiguration object with validation status.
+.PARAMETER FilePath
+    The path to the configuration YAML file.
+#>
+function Get-WinGetConfiguration {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath
+    )
+
+    try {
+        $resolvedPath = Resolve-ApplicationInputPath -Path $FilePath
+
+        $config = [WinGetConfiguration]::new($resolvedPath)
+
+        $wingetArgs = @('configure', 'show', '--file', $resolvedPath)
+        $result = Invoke-WinGetCommand -Arguments (Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'configure') -TimeoutSeconds 60 -RetryCount 1 -RetryDelaySeconds 2
+
+        if ($result.Success) {
+            $config.ValidationStatus = 'Valid'
+            $summary = ($result.Output -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 5) -join ' '
+            if ($summary.Length -gt 500) {
+                $summary = $summary.Substring(0, 500)
+            }
+            $config.Description = $summary
+        } else {
+            $config.ValidationStatus = 'Invalid'
+        }
+
+        return $config
+
+    }
+    catch {
+        Write-LogMessage "Error reading configuration: $($_.Exception.Message)" -Level Error
+        return $null
+    }
+}
+
+<#
+.SYNOPSIS
+    Validates a WinGet configuration file.
+.DESCRIPTION
+    Checks whether a YAML configuration file is valid according to WinGet's
+    configuration schema without actually applying it.
+.PARAMETER FilePath
+    The path to the configuration YAML file to validate.
+#>
+function Test-WinGetConfiguration {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath
+    )
+
+    try {
+        $resolvedPath = Resolve-ApplicationInputPath -Path $FilePath
+
+        $wingetArgs = @('configure', 'validate', '--file', $resolvedPath)
+        $result = Invoke-WinGetCommand -Arguments (Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'configure') -TimeoutSeconds 60 -RetryCount 1 -RetryDelaySeconds 2
+
+        if ($result.Success) {
+            Write-LogMessage "Configuration validation passed" -Level Success
+        } else {
+            Write-LogMessage "Configuration validation failed: $($result.ErrorMessage)" -Level Warning
+        }
+
+        return $result.Success
+
+    }
+    catch {
+        Write-LogMessage "Error validating configuration: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+<#
+.SYNOPSIS
+    Applies a WinGet configuration file.
+.DESCRIPTION
+    Executes a WinGet configuration file to set up the system according to
+    the defined configuration manifest.
+.PARAMETER FilePath
+    The path to the configuration YAML file to apply.
+#>
+function Invoke-WinGetConfiguration {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath
+    )
+
+    try {
+        $resolvedPath = Resolve-ApplicationInputPath -Path $FilePath
+
+        $wingetArgs = @('configure', '--file', $resolvedPath)
+        Write-LogMessage "Applying WinGet configuration from '$resolvedPath'..." -Level Info
+        $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'configure'
+        $configTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetConfigure' -FallbackSeconds 600
+        $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $configTimeout -RetryCount 1 -RetryDelaySeconds 5
+
+        if ($result.Success) {
+            Write-LogMessage "Configuration applied successfully" -Level Success
+        } else {
+            Write-LogMessage "Configuration application failed: $($result.ErrorMessage)" -Level Error
+        }
+
+        return $result.Success
+
+    }
+    catch {
+        Write-LogMessage "Error applying configuration: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+<#
+.SYNOPSIS
+    Lists all available WinGet experimental features.
+.DESCRIPTION
+    Retrieves the current status of all experimental features in WinGet,
+    indicating which features are enabled or disabled.
+#>
+function Get-WinGetFeatures {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param()
+
+    try {
+        $wingetArgs = @('features')
+        $query = Invoke-WinGetQuery -BaseArgs $wingetArgs -CommandName 'features' -TimeoutKey 'WinGetList' -RetryCount 1
+
+        if (-not $query.Success) {
+            Write-LogMessage "Failed to get features: $($query.ErrorMessage)" -Level Error -StatusMessage "Warning: Could not load WinGet features."
+            return @()
+        }
+
+        $features = [System.Collections.Generic.List[WinGetFeature]]::new()
+
+        foreach ($row in $query.Rows) {
+            try {
+                $name = if ($row.PSObject.Properties['Feature']) { $row.Feature.Trim() }
+                        elseif ($row.PSObject.Properties['Name']) { $row.Name.Trim() }
+                        else { continue }
+
+                $state = if ($row.PSObject.Properties['State']) { $row.State.Trim() }
+                          elseif ($row.PSObject.Properties['Status']) { $row.Status.Trim() }
+                          else { 'Disabled' }
+
+                $feature = [WinGetFeature]::new($name)
+                $feature.IsEnabled = $state -eq 'Enabled'
+
+                $features.Add($feature)
+            }
+            catch {
+                Write-Debug "Error parsing feature row: $($_.Exception.Message)"
+            }
+        }
+
+        return $features.ToArray()
+
+    }
+    catch {
+        Write-LogMessage "Error getting WinGet features: $($_.Exception.Message)" -Level Error
+        return @()
+    }
+}
+
+function Invoke-WinGetServiceCommand {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string[]]$BaseArgs,
+        [Parameter(Mandatory)][string]$CommandName,
+        [string]$TimeoutKey = 'WinGetList',
+        [int]$FallbackSeconds = 120,
+        [int]$RetryCount = 1,
+        [int]$RetryDelaySeconds = 2
+    )
+
+    try {
+        $timeoutSeconds = Get-CommandTimeoutSeconds -TimeoutKey $TimeoutKey -FallbackSeconds $FallbackSeconds
+        $finalArgs = Get-WinGetArguments -BaseArgs $BaseArgs -CommandName $CommandName
+        $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $timeoutSeconds -RetryCount $RetryCount -RetryDelaySeconds $RetryDelaySeconds
+        return $result
+    }
+    catch {
+        Write-LogMessage "WinGet command '$CommandName' failed before completion: $($_.Exception.Message)" -Level Error
+        return [PSCustomObject]@{
+            Success      = $false
+            ExitCode     = -1
+            Output       = ''
+            ErrorMessage = $_.Exception.Message
+        }
+    }
+}
+
+function Add-WinGetSource {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Argument,
+        [string]$Type,
+        [ValidateSet('none', 'trusted')][string]$TrustLevel,
+        [string]$Header,
+        [switch]$Explicit
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Source name cannot be empty.' }
+        if ([string]::IsNullOrWhiteSpace($Argument)) { throw 'Source argument cannot be empty.' }
+
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('source')
+        $wingetArgs.Add('add')
+        $wingetArgs.Add('--name')
+        $wingetArgs.Add($Name.Trim())
+        $wingetArgs.Add('--arg')
+        $wingetArgs.Add($Argument.Trim())
+
+        if (-not [string]::IsNullOrWhiteSpace($Type)) {
+            $wingetArgs.Add('--type')
+            $wingetArgs.Add($Type.Trim())
+        }
+        if (-not [string]::IsNullOrWhiteSpace($TrustLevel)) {
+            $wingetArgs.Add('--trust-level')
+            $wingetArgs.Add($TrustLevel.Trim())
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Header)) {
+            $wingetArgs.Add('--header')
+            $wingetArgs.Add($Header.Trim())
+        }
+        if ($Explicit) {
+            $wingetArgs.Add('--explicit')
+        }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'source' -TimeoutKey 'WinGetList' -FallbackSeconds 180
+        if ($result.Success) {
+            Write-LogMessage "Source '$Name' added successfully." -Level Success
+        } else {
+            Write-LogMessage "Failed to add source '$Name': $($result.ErrorMessage)" -Level Error
+        }
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error adding WinGet source '$Name': $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Edit-WinGetSource {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Nullable[bool]]$Explicit,
+        [string]$Header
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Source name cannot be empty.' }
+
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('source')
+        $wingetArgs.Add('edit')
+        $wingetArgs.Add('--name')
+        $wingetArgs.Add($Name.Trim())
+
+        if ($null -ne $Explicit) {
+            $wingetArgs.Add('--explicit')
+            $wingetArgs.Add($Explicit.Value.ToString().ToLowerInvariant())
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Header)) {
+            $wingetArgs.Add('--header')
+            $wingetArgs.Add($Header.Trim())
+        }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'source' -TimeoutKey 'WinGetList' -FallbackSeconds 120
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error editing WinGet source '$Name': $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Remove-WinGetSource {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param([Parameter(Mandatory)][string]$Name)
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Source name cannot be empty.' }
+        $result = Invoke-WinGetServiceCommand -BaseArgs @('source', 'remove', '--name', $Name.Trim()) -CommandName 'source' -TimeoutKey 'WinGetList' -FallbackSeconds 120
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error removing WinGet source '$Name': $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Reset-WinGetSource {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [string]$Name,
+        [switch]$Force
+    )
+
+    try {
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('source')
+        $wingetArgs.Add('reset')
+        if (-not [string]::IsNullOrWhiteSpace($Name)) {
+            $wingetArgs.Add('--name')
+            $wingetArgs.Add($Name.Trim())
+        }
+        if ($Force) {
+            $wingetArgs.Add('--force')
+        }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'source' -TimeoutKey 'WinGetList' -FallbackSeconds 180
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error resetting WinGet sources: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Export-WinGetSource {
+    [CmdletBinding()]
+    param([string]$Name)
+
+    try {
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('source')
+        $wingetArgs.Add('export')
+        if (-not [string]::IsNullOrWhiteSpace($Name)) {
+            $wingetArgs.Add('--name')
+            $wingetArgs.Add($Name.Trim())
+        }
+
+        return Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'source' -TimeoutKey 'WinGetList' -FallbackSeconds 120
+    }
+    catch {
+        Write-LogMessage "Error exporting WinGet source '$Name': $($_.Exception.Message)" -Level Error
+        return [PSCustomObject]@{ Success = $false; ErrorMessage = $_.Exception.Message; Output = '' }
+    }
+}
+
+function Get-WinGetPins {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param(
+        [string]$PackageId,
+        [string]$Source
+    )
+
+    $wingetArgs = [System.Collections.Generic.List[string]]::new()
+    $wingetArgs.Add('pin')
+    $wingetArgs.Add('list')
+    if (-not [string]::IsNullOrWhiteSpace($PackageId)) {
+        $wingetArgs.Add('--id')
+        $wingetArgs.Add($PackageId.Trim())
+        $wingetArgs.Add('--exact')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Source)) {
+        $wingetArgs.Add('--source')
+        $wingetArgs.Add($Source.Trim())
+    }
+
+    $query = Invoke-WinGetQuery -BaseArgs $wingetArgs.ToArray() -CommandName 'pin' -TimeoutKey 'WinGetList' -RetryCount 1
+    if (-not $query.Success) {
+        Write-LogMessage "Failed to list WinGet pins: $($query.ErrorMessage)" -Level Error
+        return @()
+    }
+    return @($query.Rows)
+}
+
+function Add-WinGetPin {
+    [CmdletBinding(DefaultParameterSetName = 'ById')]
+    [OutputType([System.Boolean])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'ById')][string]$PackageId,
+        [string]$Version,
+        [string]$Source,
+        [switch]$Blocking,
+        [switch]$Installed,
+        [switch]$Force
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($PackageId)) { throw 'Package ID cannot be empty.' }
+
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('pin')
+        $wingetArgs.Add('add')
+        $wingetArgs.Add('--id')
+        $wingetArgs.Add($PackageId.Trim())
+        $wingetArgs.Add('--exact')
+
+        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+            $wingetArgs.Add('--version')
+            $wingetArgs.Add($Version.Trim())
+        }
+        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+            $wingetArgs.Add('--source')
+            $wingetArgs.Add($Source.Trim())
+        }
+        if ($Blocking) { $wingetArgs.Add('--blocking') }
+        if ($Installed) { $wingetArgs.Add('--installed') }
+        if ($Force) { $wingetArgs.Add('--force') }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'pin' -TimeoutKey 'WinGetInstall' -FallbackSeconds 120
+        if ($result.Success) {
+            Write-LogMessage "Native WinGet pin added for $PackageId." -Level Success
+        } else {
+            Write-LogMessage "Failed to add native WinGet pin for ${PackageId}: $($result.ErrorMessage)" -Level Error
+        }
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error adding native WinGet pin for '$PackageId': $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Remove-WinGetPin {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [Parameter(Mandatory)][string]$PackageId,
+        [string]$Source,
+        [switch]$Installed
+    )
+
+    try {
+        if ([string]::IsNullOrWhiteSpace($PackageId)) { throw 'Package ID cannot be empty.' }
+
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('pin')
+        $wingetArgs.Add('remove')
+        $wingetArgs.Add('--id')
+        $wingetArgs.Add($PackageId.Trim())
+        $wingetArgs.Add('--exact')
+        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+            $wingetArgs.Add('--source')
+            $wingetArgs.Add($Source.Trim())
+        }
+        if ($Installed) { $wingetArgs.Add('--installed') }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'pin' -TimeoutKey 'WinGetInstall' -FallbackSeconds 120
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error removing native WinGet pin for '$PackageId': $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Reset-WinGetPins {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [string]$Source,
+        [switch]$Force
+    )
+
+    try {
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('pin')
+        $wingetArgs.Add('reset')
+        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+            $wingetArgs.Add('--source')
+            $wingetArgs.Add($Source.Trim())
+        }
+        if ($Force) { $wingetArgs.Add('--force') }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'pin' -TimeoutKey 'WinGetInstall' -FallbackSeconds 120
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error resetting native WinGet pins: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Open-WinGetUserSettings {
+    [CmdletBinding()]
+    param()
+
+    return Invoke-WinGetServiceCommand -BaseArgs @('settings') -CommandName 'settings' -TimeoutKey 'WinGetList' -FallbackSeconds 60
+}
+
+function Export-WinGetSettings {
+    [CmdletBinding()]
+    param()
+
+    return Invoke-WinGetServiceCommand -BaseArgs @('settings', 'export') -CommandName 'settings' -TimeoutKey 'WinGetList' -FallbackSeconds 60
+}
+
+function Set-WinGetAdminSetting {
+    [CmdletBinding(DefaultParameterSetName = 'Enable')]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(ParameterSetName = 'Enable')][switch]$Enable,
+        [Parameter(ParameterSetName = 'Disable')][switch]$Disable
+    )
+
+    if (-not (Test-IsElevatedSession)) {
+        return [PSCustomObject]@{
+            Success      = $false
+            ExitCode     = -1
+            Output       = ''
+            ErrorMessage = 'Changing WinGet administrator settings requires an elevated administrator session.'
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return [PSCustomObject]@{
+            Success      = $false
+            ExitCode     = -1
+            Output       = ''
+            ErrorMessage = 'Administrator setting name cannot be empty.'
+        }
+    }
+
+    $enableRequested = ($PSCmdlet.ParameterSetName -eq 'Enable') -or $Enable
+    $stateSwitch = if ($Disable -and -not $enableRequested) { '--disable' } else { '--enable' }
+    return Invoke-WinGetServiceCommand -BaseArgs @('settings', 'set', $Name.Trim(), $stateSwitch) -CommandName 'settings' -TimeoutKey 'WinGetList' -FallbackSeconds 60
+}
+
+function Reset-WinGetAdminSetting {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Name)
+
+    if (-not (Test-IsElevatedSession)) {
+        return [PSCustomObject]@{
+            Success      = $false
+            ExitCode     = -1
+            Output       = ''
+            ErrorMessage = 'Resetting WinGet administrator settings requires an elevated administrator session.'
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return [PSCustomObject]@{
+            Success      = $false
+            ExitCode     = -1
+            Output       = ''
+            ErrorMessage = 'Administrator setting name cannot be empty.'
+        }
+    }
+
+    return Invoke-WinGetServiceCommand -BaseArgs @('settings', 'reset', $Name.Trim()) -CommandName 'settings' -TimeoutKey 'WinGetList' -FallbackSeconds 60
+}
+
+function Get-WinGetConfigurationList {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param()
+
+    $query = Invoke-WinGetQuery -BaseArgs @('configure', 'list') -CommandName 'configure' -TimeoutKey 'WinGetList' -RetryCount 1
+    if (-not $query.Success) {
+        Write-LogMessage "Failed to list WinGet configuration history: $($query.ErrorMessage)" -Level Error
+        return @()
+    }
+    return @($query.Rows)
+}
+
+function Test-WinGetConfigurationState {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param([Parameter(Mandatory)][string]$FilePath)
+
+    if (-not (Test-Path $FilePath)) {
+        Write-LogMessage "Configuration file not found: '$FilePath'" -Level Error
+        return $false
+    }
+
+    $result = Invoke-WinGetServiceCommand -BaseArgs @('configure', 'test', '--file', $FilePath) -CommandName 'configure' -TimeoutKey 'WinGetList' -FallbackSeconds 300
+    return [bool]$result.Success
+}
+
+function Export-WinGetConfiguration {
+    [CmdletBinding(DefaultParameterSetName = 'All')]
+    [OutputType([System.Boolean])]
+    param(
+        [Parameter(Mandatory)][string]$OutputPath,
+        [Parameter(ParameterSetName = 'All')][switch]$All,
+        [Parameter(ParameterSetName = 'Package')][string]$PackageId,
+        [Parameter(ParameterSetName = 'Resource')][string]$Module,
+        [Parameter(ParameterSetName = 'Resource')][string]$Resource
+    )
+
+    try {
+        $resolvedOutputPath = [System.IO.Path]::GetFullPath($OutputPath)
+        # Apply the same safe-path policy used by the other export paths (reparse points,
+        # traversal, allowed base directories) before handing the path to winget.
+        if (Get-Command Test-SafePathPolicy -ErrorAction SilentlyContinue) {
+            $resolvedOutputPath = Test-SafePathPolicy -Path $resolvedOutputPath -AllowNonExisting
+        }
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('configure')
+        $wingetArgs.Add('export')
+        $wingetArgs.Add('--output')
+        $wingetArgs.Add($resolvedOutputPath)
+
+        $exportAllResources = ($PSCmdlet.ParameterSetName -eq 'All') -or $All
+
+        if ($PSCmdlet.ParameterSetName -eq 'Package') {
+            if ([string]::IsNullOrWhiteSpace($PackageId)) { throw 'Package ID cannot be empty.' }
+            $wingetArgs.Add('--package-id')
+            $wingetArgs.Add($PackageId.Trim())
+        }
+        elseif ($PSCmdlet.ParameterSetName -eq 'Resource') {
+            if ([string]::IsNullOrWhiteSpace($Module) -or [string]::IsNullOrWhiteSpace($Resource)) {
+                throw 'Module and resource are required for resource export.'
+            }
+            $wingetArgs.Add('--module')
+            $wingetArgs.Add($Module.Trim())
+            $wingetArgs.Add('--resource')
+            $wingetArgs.Add($Resource.Trim())
+        }
+        elseif ($exportAllResources) {
+            $wingetArgs.Add('--all')
+        }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'configure' -TimeoutKey 'WinGetList' -FallbackSeconds 300
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error exporting WinGet configuration: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Invoke-WinGetConfigurationHistory {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param([Parameter(Mandatory)][string]$HistoryIdentifier)
+
+    if ([string]::IsNullOrWhiteSpace($HistoryIdentifier)) {
+        Write-LogMessage 'Configuration history identifier cannot be empty.' -Level Error
+        return $false
+    }
+
+    $result = Invoke-WinGetServiceCommand -BaseArgs @('configure', '--history', $HistoryIdentifier.Trim()) -CommandName 'configure' -TimeoutKey 'WinGetInstall' -FallbackSeconds 600 -RetryDelaySeconds 5
+    return [bool]$result.Success
+}
+
+function Get-WinGetInstallerHash {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [switch]$Msix
+    )
+
+    try {
+        $resolvedPath = Resolve-ApplicationInputPath -Path $FilePath
+    }
+    catch {
+        return [PSCustomObject]@{
+            Success      = $false
+            ExitCode     = -1
+            Output       = ''
+            ErrorMessage = $_.Exception.Message
+        }
+    }
+    $wingetArgs = [System.Collections.Generic.List[string]]::new()
+    $wingetArgs.Add('hash')
+    $wingetArgs.Add('--file')
+    $wingetArgs.Add($resolvedPath)
+    if ($Msix) {
+        $wingetArgs.Add('--msix')
+    }
+
+    return Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'hash' -TimeoutKey 'WinGetList' -FallbackSeconds 120
+}
+
+function Test-WinGetManifest {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [Parameter(Mandatory)][string]$ManifestPath,
+        [switch]$PassThru
+    )
+
+    try {
+        $resolvedPath = Resolve-ApplicationInputPath -Path $ManifestPath -AllowDirectory
+    }
+    catch {
+        Write-LogMessage "Manifest path not found or not allowed: '$ManifestPath'" -Level Error
+        $missingResult = [PSCustomObject]@{
+            Success      = $false
+            ExitCode     = -1
+            Output       = ''
+            ErrorMessage = $_.Exception.Message
+        }
+        if ($PassThru) {
+            return $missingResult
+        }
+        return $false
+    }
+
+    $result = Invoke-WinGetServiceCommand -BaseArgs @('validate', '--manifest', $resolvedPath) -CommandName 'validate' -TimeoutKey 'WinGetList' -FallbackSeconds 120
+    if ($PassThru) {
+        return $result
+    }
+    return [bool]$result.Success
+}
+
+function Export-WinGetDscV3Resource {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [Parameter(Mandatory)][ValidateSet('package', 'source', 'user-settings-file', 'admin-settings')][string]$Resource,
+        [string]$OutputDirectory,
+        [switch]$PassThru
+    )
+
+    try {
+        $wingetArgs = [System.Collections.Generic.List[string]]::new()
+        $wingetArgs.Add('dscv3')
+        $wingetArgs.Add($Resource)
+        $wingetArgs.Add('--manifest')
+        if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
+            $wingetArgs.Add('--output')
+            $wingetArgs.Add((Resolve-ApplicationInputPath -Path $OutputDirectory -AllowDirectory -AllowNonExisting))
+        }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs $wingetArgs.ToArray() -CommandName 'dscv3' -TimeoutKey 'WinGetList' -FallbackSeconds 120
+        if ($PassThru) {
+            return $result
+        }
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Error exporting WinGet DSC v3 resource '$Resource': $($_.Exception.Message)" -Level Error
+        if ($PassThru) {
+            return [PSCustomObject]@{
+                Success      = $false
+                ExitCode     = -1
+                Output       = ''
+                ErrorMessage = $_.Exception.Message
+            }
+        }
+        return $false
+    }
+}
+
+
+
+<#
+.SYNOPSIS
+    Gets a list of cached application installers.
+.DESCRIPTION
+    Returns information about all installers stored in the WinGet package cache,
+    including file names, paths, sizes, and modification dates.
+#>
+function Get-CachedInstallers {
+    [CmdletBinding()]
+    [OutputType([System.Object[]])]
+    param()
+
+    try {
+        $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+
+        if (-not (Test-Path $cacheDir)) {
+            return @()
+        }
+
+        $installers = [System.Collections.Generic.List[object]]::new()
+        $files = Get-ChildItem -LiteralPath $cacheDir -Recurse -Include *.exe, *.msi, *.msix, *.appx, *.zip -ErrorAction SilentlyContinue
+
+        foreach ($file in $files) {
+            [void]$installers.Add([PSCustomObject]@{
+                Name = $file.Name
+                FullPath = $file.FullName
+                SizeBytes = $file.Length
+                SizeMB = [Math]::Round($file.Length / 1MB, 2)
+                LastModified = $file.LastWriteTime
+            })
+        }
+
+        return $installers.ToArray() | Sort-Object LastModified -Descending
+
+    }
+    catch {
+        Write-LogMessage "Error getting cached installers: $($_.Exception.Message)" -Level Error
+        return @()
+    }
+}
+
+<#
+.SYNOPSIS
+    Clears the WinGet installer cache.
+.DESCRIPTION
+    Removes all cached installer files from the WinGet package directory.
+    Prompts for confirmation unless the Force switch is used.
+.PARAMETER Force
+    Switch to skip confirmation prompt.
+#>
+function Clear-InstallerCache {
+    [CmdletBinding()]
+    param(
+        [switch]$Force
+    )
+
+    try {
+        $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+
+        if (-not (Test-Path $cacheDir)) {
+            Write-LogMessage "Cache directory does not exist" -Level Info
+            return $true
+        }
+
+        if (Get-Command Test-SafePathPolicy -ErrorAction SilentlyContinue) {
+            $cacheDir = Test-SafePathPolicy -Path $cacheDir -AllowDirectory
+        } else {
+            $cacheDir = [System.IO.Path]::GetFullPath($cacheDir)
+        }
+
+        if (-not $Force) {
+            $confirmation = Read-Host "Are you sure you want to clear the installer cache? This will delete $($cacheDir) (Y/N)"
+            if ($confirmation -ne 'Y') {
+                Write-LogMessage "Cache clear cancelled" -Level Info
+                return $false
+            }
+        }
+
+        Write-LogMessage "Clearing installer cache..." -Level Info
+        Get-ChildItem -LiteralPath $cacheDir -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        Write-LogMessage "Cache cleared successfully" -Level Success
+        return $true
+
+    }
+    catch {
+        Write-LogMessage "Error clearing cache: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+<#
+.SYNOPSIS
+    Calculates the total size of the installer cache.
+.DESCRIPTION
+    Returns the total disk space used by cached installers in megabytes.
+#>
+function Get-CacheSize {
+    [CmdletBinding()]
+    [OutputType([System.Int32])]
+    param()
+
+    try {
+        $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+
+        if (-not (Test-Path $cacheDir)) {
+            return 0
+        }
+
+        $size = (Get-ChildItem -LiteralPath $cacheDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
+        return [Math]::Round($size / 1MB, 2)
+
+    }
+    catch {
+        Write-Debug "Error calculating cache size: $($_.Exception.Message)"
+        return 0
+    }
+}
+
+#endregion 8 WinGet Operations

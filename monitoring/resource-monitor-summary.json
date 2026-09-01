@@ -1,0 +1,49 @@
+{
+  "StartedUtc": "2026-08-05T00:31:43.2796034Z",
+  "DurationMinutes": 120,
+  "IntervalSeconds": 60,
+  "SampleCount": 120,
+  "AppExitedEarly": false,
+  "WorkingSetMB": {
+    "First": 354.4,
+    "Last": 363.5,
+    "Min": 354.4,
+    "Max": 372.7,
+    "DeltaAbs": 9.100000000000023
+  },
+  "PrivateMemoryMB": {
+    "First": 224.7,
+    "Last": 232.9,
+    "Min": 224.7,
+    "Max": 232.9,
+    "DeltaAbs": 8.200000000000017
+  },
+  "HandleCount": {
+    "First": 929.0,
+    "Last": 1047.0,
+    "Min": 882.0,
+    "Max": 1047.0,
+    "DeltaAbs": 118.0
+  },
+  "GdiObjects": {
+    "First": 25.0,
+    "Last": 25.0,
+    "Min": 25.0,
+    "Max": 25.0,
+    "DeltaAbs": 0.0
+  },
+  "UserObjects": {
+    "First": 45.0,
+    "Last": 42.0,
+    "Min": 42.0,
+    "Max": 45.0,
+    "DeltaAbs": -3.0
+  },
+  "ThreadCount": {
+    "First": 56.0,
+    "Last": 38.0,
+    "Min": 35.0,
+    "Max": 56.0,
+    "DeltaAbs": -18.0
+  }
+}
