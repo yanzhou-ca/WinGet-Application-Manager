@@ -28,8 +28,14 @@ state on `.Tag` (see the timer/dialog handlers in `UI/Handlers.ps1`).
 
 ## Conventions
 
-- Logging through `Write-LogMessage -Level Debug|Info|Warning|Error|Success`; error
-  handling through `Invoke-ErrorPolicy`. No `Write-Host` in modules.
+- Logging through `Write-LogMessage -Level Info|Success|Warning|Error` (there is no
+  `Debug` level and no other parameters -- `Write-Debug` is for diagnostics; a test
+  checks every call); error handling through `Invoke-ErrorPolicy`. No `Write-Host` in
+  modules except the logger itself and console-mode user messages.
+- PowerShell class methods ignore default parameter values: write overloads instead
+  (a test fails on any `[void]Method([int]$x = 5)`).
+- Do not combine `Set-Content -Encoding UTF8` with output that other tools parse: it
+  writes a BOM on Windows PowerShell 5.1. Use `Write-Utf8NoBomFile`.
 - Approved PowerShell verbs, `[CmdletBinding()]`, comment-based help, and `#region N`
   section markers that continue a numbering scheme across files.
 - Design tokens live in the static `AppConfiguration` class (`Core/Types.ps1`).
@@ -40,8 +46,8 @@ state on `.Tag` (see the timer/dialog handlers in `UI/Handlers.ps1`).
 ## Before you push
 
 ```powershell
-Invoke-Pester -Path tests          # add/extend a test for every fix
-.\scripts\validate-repo.ps1        # structure, syntax parse, analyzer, Pester
+.\scripts\Invoke-Tests.ps1         # Pester 5+ guard; add/extend a test for every fix
+.\scripts\validate-repo.ps1        # structure, syntax parse, ASCII check, analyzer, Pester
 ```
 
 **Module integrity:** if `manifest.json` exists at the repo root, editing any file

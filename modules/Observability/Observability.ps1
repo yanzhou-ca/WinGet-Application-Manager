@@ -247,8 +247,12 @@ if (-not $Context) {
 }
 
 $endedAt = [datetime]::UtcNow
-$startedAt = [datetime]::Parse($Context.StartedAtUtc)
-$durationMs = [int]($endedAt - $startedAt).TotalMilliseconds
+# The stamp is an ISO-8601 UTC string ("...Z"). A plain [datetime]::Parse converts that to LOCAL
+# time, so subtracting it from UtcNow was wrong by the whole UTC offset (14,400,000 ms on UTC-4).
+# AdjustToUniversal keeps it UTC; AssumeUniversal covers a stamp that carries no zone designator.
+$utcStyles = [System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal
+$startedAt = [datetime]::Parse([string]$Context.StartedAtUtc, [System.Globalization.CultureInfo]::InvariantCulture, $utcStyles)
+$durationMs = [int][Math]::Max(0, ($endedAt - $startedAt).TotalMilliseconds)
 
 Write-ObservabilityEvent -EventType "operation.complete" -Level $(if ($Success) { "Success" } else { "Error" }) -Message "Operation completed: $($Context.OperationName)" -Data @{
     OperationName = $Context.OperationName
@@ -346,6 +350,11 @@ function Write-ObservabilityEvent {
     )
 
 if (-not $Script:State.Observability.Initialized) {
+    return
+}
+
+# Opted-out sessions are "initialized" (so nothing re-initializes them) but have no log file.
+if ([string]::IsNullOrWhiteSpace($Script:State.Observability.EventLogPath)) {
     return
 }
 
@@ -492,14 +501,14 @@ function Export-OperationalKpiSnapshot {
     [CmdletBinding()]
     param()
 
-if (-not $Script:State.Observability.Initialized) {
+if (-not $Script:State.Observability.Initialized -or [string]::IsNullOrWhiteSpace($Script:State.Observability.SummaryPath)) {
     return
 }
 
 try {
     $snapshot = Get-OperationalKpiSnapshot
     $json = $snapshot | ConvertTo-Json -Depth 6
-    Set-Content -Path $Script:State.Observability.SummaryPath -Value $json -Encoding UTF8
+    Write-Utf8NoBomFile -Path $Script:State.Observability.SummaryPath -Content $json
 }
 catch {
     Write-Debug "Failed to export KPI snapshot: $($_.Exception.Message)"

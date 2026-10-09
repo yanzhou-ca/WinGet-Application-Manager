@@ -45,5 +45,10 @@ if (-not [string]::IsNullOrWhiteSpace($outputDirectory) -and -not (Test-Path -Li
     New-Item -Path $outputDirectory -ItemType Directory -Force | Out-Null
 }
 
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $OutputPath -Encoding UTF8
+# Byte-reproducible on both runtimes: Set-Content -Encoding UTF8 writes a BOM on Windows PowerShell 5.1
+# (and none on PowerShell 7), and the line ending of ConvertTo-Json output follows the host. The committed
+# file is BOM-less with CRLF endings (.gitattributes), so write exactly that.
+$json = ($manifest | ConvertTo-Json -Depth 4) -replace "\r?\n", "`r`n"
+$fullOutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
+[System.IO.File]::WriteAllText($fullOutputPath, $json, (New-Object System.Text.UTF8Encoding($false)))
 Write-Host "Generated manifest with $($manifest.Files.Count) files at $OutputPath"

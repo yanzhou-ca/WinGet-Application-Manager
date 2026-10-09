@@ -11,6 +11,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:ExitCode = 0
+
+# Every path below is relative to the repository root, whatever the caller's working directory is.
+Set-Location -LiteralPath (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $script:DetailedOutput = [bool]($PSBoundParameters.ContainsKey('Verbose') -and $PSBoundParameters['Verbose'])
 
 if ([string]::IsNullOrWhiteSpace($TestResultOutputPath)) {
@@ -68,9 +71,7 @@ $requiredDirs = @(
     'tests/unit',
     'tests/integration',
     'tests/parser',
-    'tests/security',
-    'docs',
-    '.github/workflows'
+    'tests/security'
 )
 
 $dirFailures = 0
@@ -198,10 +199,11 @@ if (-not $SkipFormatCheck) {
         Import-Module PSScriptAnalyzer -ErrorAction Stop
         Write-Host "Running PSScriptAnalyzer..."
 
-        $saResults = Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1 -ErrorAction SilentlyContinue
+        $saResults = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1 -ErrorAction SilentlyContinue)
+        $saErrors = @($saResults | Where-Object { $_.Severity -eq 'Error' })
 
-        if ($saResults) {
-            Write-WarningMsg "Script Analyzer found $($saResults.Count) issue(s)"
+        if ($saResults.Count -gt 0) {
+            Write-WarningMsg "Script Analyzer found $($saResults.Count) issue(s) ($($saErrors.Count) of Error severity)"
             if ($script:DetailedOutput) {
                 foreach ($result in $saResults) {
                     Write-Host "  $($result.Severity): $($result.Message) ($($result.ScriptName):$($result.Line))" -ForegroundColor Yellow
@@ -209,6 +211,11 @@ if (-not $SkipFormatCheck) {
             }
         } else {
             Write-Success "No Script Analyzer issues found"
+        }
+
+        # Warnings stay advisory; an Error-severity finding fails the validation.
+        if ($saErrors.Count -gt 0) {
+            Write-Failure "$($saErrors.Count) Script Analyzer finding(s) of Error severity"
         }
     }
     catch {
@@ -219,30 +226,37 @@ if (-not $SkipFormatCheck) {
 if (-not $SkipTests) {
     Write-Section "Test Suite Execution"
 
-    try {
-        Import-Module Pester -MinimumVersion 5.0 -ErrorAction Stop
-
-        $config = New-PesterConfiguration
-        $config.Run.Path = "$PWD/tests"
-        $config.Output.Verbosity = if ($script:DetailedOutput) { 'Detailed' } else { 'Normal' }
-        $config.Run.Exit = $true
-        $config.TestResult.Enabled = $true
-        $config.TestResult.OutputPath = $TestResultOutputPath
-        $config.TestResult.OutputFormat = 'NUnitXml'
-
-        Write-Host "Running Pester tests..."
-        Write-Host "Writing Pester results to: $TestResultOutputPath"
-        $result = Invoke-Pester -Configuration $config
-
-        if ($result.FailedCount -gt 0) {
-            Write-Failure "Tests failed: $($result.FailedCount) of $($result.TotalCount)"
-            $script:ExitCode = 1
-        } else {
-            Write-Success "All $($result.TotalCount) tests passed"
-        }
+    # Windows ships Pester 3.4, whose Should syntax cannot run these tests at all; a machine without
+    # Pester 5+ must fail validation, not "pass" without having run a single test.
+    $pesterModule = Get-Module -ListAvailable -Name Pester | Where-Object { $_.Version -ge [version]'5.0.0' } | Sort-Object Version -Descending | Select-Object -First 1
+    if (-not $pesterModule) {
+        Write-Failure "Pester 5 or newer is required to run the tests (Windows ships 3.4). Install it with: Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -Force -SkipPublisherCheck"
     }
-    catch {
-        Write-WarningMsg "Pester not available or tests failed: $($_.Exception.Message)"
+    else {
+        try {
+            Import-Module $pesterModule.Path -Force -ErrorAction Stop
+
+            $config = New-PesterConfiguration
+            $config.Run.Path = "$PWD/tests"
+            $config.Run.PassThru = $true
+            $config.Output.Verbosity = if ($script:DetailedOutput) { 'Detailed' } else { 'Normal' }
+            $config.TestResult.Enabled = $true
+            $config.TestResult.OutputPath = $TestResultOutputPath
+            $config.TestResult.OutputFormat = 'NUnitXml'
+
+            Write-Host "Running Pester tests..."
+            Write-Host "Writing Pester results to: $TestResultOutputPath"
+            $result = Invoke-Pester -Configuration $config
+
+            if ($result.FailedCount -gt 0 -or $result.FailedContainersCount -gt 0) {
+                Write-Failure "Tests failed: $($result.FailedCount) of $($result.TotalCount) (failed containers: $($result.FailedContainersCount))"
+            } else {
+                Write-Success "All $($result.TotalCount) tests passed"
+            }
+        }
+        catch {
+            Write-Failure "The Pester run failed: $($_.Exception.Message)"
+        }
     }
 }
 

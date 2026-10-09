@@ -371,7 +371,7 @@ function Save-PackageInstallerToCache {
     }
 
     $finalArgs = Get-WinGetArguments -BaseArgs $downloadArgs -CommandName 'download'
-    $downloadTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 600
+    $downloadTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetDownload' -FallbackSeconds 900
 
     Write-LogMessage "Caching installer for $packageId v$targetVersion..." -Level Info
 
@@ -442,7 +442,10 @@ function Remove-CacheEntry {
     $cacheRoot = Get-PackageCacheRoot
     $index = Get-CacheIndex
 
-    if (-not $index.Entries.$PackageId) {
+    # Get-CacheIndex normalizes Entries and Versions to hashtables, so they are enumerated and edited
+    # with the dictionary API. Reading .PSObject.Properties off a hashtable lists its own members
+    # (Count, Keys, IsReadOnly, ...) and .Remove() on that collection never touches the data.
+    if (-not $index.Entries.ContainsKey($PackageId)) {
         Write-Debug "Cache entry not found for $PackageId."
         return $false
     }
@@ -453,22 +456,23 @@ function Remove-CacheEntry {
         if (Test-Path -LiteralPath $packagePath) {
             Remove-Item -LiteralPath $packagePath -Recurse -Force -ErrorAction SilentlyContinue
         }
-        $index.Entries.PSObject.Properties.Remove($PackageId)
+        [void]$index.Entries.Remove($PackageId)
         Write-LogMessage "Removed all cached versions for $PackageId." -Level Info
     }
     else {
-        if (-not $index.Entries.$PackageId.Versions.$Version) {
+        $packageEntry = $index.Entries[$PackageId]
+        if (-not ($packageEntry.Versions -is [System.Collections.IDictionary]) -or -not $packageEntry.Versions.ContainsKey($Version)) {
             return $false
         }
-        $versionEntry = $index.Entries.$PackageId.Versions.$Version
+        $versionEntry = $packageEntry.Versions[$Version]
         $installerPath = Resolve-CacheChildPath -Root $cacheRoot -Child $versionEntry.InstallerPath
         if (Test-Path -LiteralPath $installerPath) {
             Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
         }
-        $index.Entries.$PackageId.Versions.PSObject.Properties.Remove($Version)
-        if ($index.Entries.$PackageId.LatestVersion -eq $Version) {
-            $remaining = @($index.Entries.$PackageId.Versions.PSObject.Properties.Name)
-            $index.Entries.$PackageId.LatestVersion = if ($remaining.Count -gt 0) { $remaining[-1] } else { "" }
+        [void]$packageEntry.Versions.Remove($Version)
+        if ($packageEntry.LatestVersion -eq $Version) {
+            $remaining = @($packageEntry.Versions.Keys | Sort-Object { try { [version]$_ } catch { $_ } })
+            $packageEntry.LatestVersion = if ($remaining.Count -gt 0) { [string]$remaining[-1] } else { "" }
         }
         Write-LogMessage "Removed cached version $Version for $PackageId." -Level Info
     }
@@ -487,13 +491,15 @@ function Get-CacheStatistics {
 
     $cacheRoot = Get-PackageCacheRoot
     $index = Get-CacheIndex
-    $entries = @($index.Entries.PSObject.Properties)
+    # Entries/Versions are hashtables (see Get-CacheIndex): enumerate them as dictionaries.
+    $entries = @($index.Entries.GetEnumerator())
     $totalSize = 0
     $versionCount = 0
 
     foreach ($entry in $entries) {
         $packageEntry = $entry.Value
-        foreach ($verEntry in $packageEntry.Versions.PSObject.Properties) {
+        if (-not ($packageEntry.Versions -is [System.Collections.IDictionary])) { continue }
+        foreach ($verEntry in $packageEntry.Versions.GetEnumerator()) {
             $versionCount++
             $versionData = $verEntry.Value
             try {
@@ -525,8 +531,8 @@ function Get-CacheStatistics {
 .DESCRIPTION
     Displays cached installers stored in the per-user offline cache managed by
     Save-PackageInstallerToCache.
-    Use Show-CacheDialog in UI/Handlers/CacheDialog.ps1 for the WinGet system installer
-    cache ($env:LOCALAPPDATA\Microsoft\WinGet\Packages).
+    Use Show-CacheDialog in UI/Handlers/CacheDialog.ps1 for the installers winget itself has
+    downloaded (%TEMP%\WinGet, see Get-WinGetInstallerCacheRoot).
 #>
 function Show-OfflineInstallerCacheDialog {
     [CmdletBinding()]
@@ -534,7 +540,7 @@ function Show-OfflineInstallerCacheDialog {
 
     $cacheStats = Get-CacheStatistics
     $index = Get-CacheIndex
-    $entries = @($index.Entries.PSObject.Properties | Sort-Object Name)
+    $entries = @($index.Entries.GetEnumerator() | Sort-Object Key)
 
     if ($entries.Count -eq 0) {
         [System.Windows.MessageBox]::Show(
@@ -570,9 +576,9 @@ function Show-OfflineInstallerCacheDialog {
     [System.Windows.Controls.Grid]::SetRow($listBox, 1)
 
     foreach ($entry in $entries) {
-        $packageId = $entry.Name
+        $packageId = $entry.Key
         $packageData = $entry.Value
-        $versions = @($packageData.Versions.PSObject.Properties.Name) -join ', '
+        $versions = @($packageData.Versions.Keys) -join ', '
         $displayText = "$packageId ($($packageData.Source)) - v$($packageData.LatestVersion) [$versions]"
         $item = New-Object System.Windows.Controls.ListBoxItem
         $item.Content = $displayText
@@ -614,7 +620,7 @@ function Show-OfflineInstallerCacheDialog {
             if ($result -eq "Yes") {
                 Remove-CacheEntry -PackageId $selectedItem.Tag
                 $listBox.Items.Remove($selectedItem)
-                $dialog.Title = "Package Cache - $(($index.Entries.PSObject.Properties).Count) packages"
+                $dialog.Title = "Package Cache - $((Get-CacheStatistics).PackageCount) packages"
             }
         }
     })

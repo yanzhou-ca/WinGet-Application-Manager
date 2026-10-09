@@ -151,6 +151,8 @@ param(
 )
 
 $script:ApplicationEntryPath = $PSCommandPath
+# Kept so an elevated restart (Request-Elevation) can pass the same options on.
+$script:ApplicationBoundParameters = $PSBoundParameters
 
 #endregion 1 Parameters and Configuration
 

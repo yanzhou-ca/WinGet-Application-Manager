@@ -255,6 +255,28 @@ function Write-LogMessage {
 
 <#
 .SYNOPSIS
+    Tests whether a string has the shape of a WinGet package identifier.
+.DESCRIPTION
+    The single definition of "looks like a package id", shared by the search/list parsers and by every
+    script exporter. Letters, digits, '.', '_', '-' and '+' (Notepad++.Notepad++,
+    Microsoft.VCRedist.2015+.x64), at least two characters, starting with a letter or digit. The
+    pattern is anchored with \z so a trailing newline cannot slip through.
+.PARAMETER PackageId
+    The candidate identifier.
+#>
+function Test-WinGetPackageIdFormat {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param([AllowNull()][AllowEmptyString()][string]$PackageId)
+
+    if ([string]::IsNullOrWhiteSpace($PackageId)) {
+        return $false
+    }
+    return [bool]($PackageId -match '^[A-Za-z0-9][A-Za-z0-9._+-]+\z')
+}
+
+<#
+.SYNOPSIS
     Validates a WinGet package ID for security and format compliance.
 .DESCRIPTION
     Checks package ID against patterns for ARP/MSIX identifiers, UUIDs, and valid WinGet naming rules.
@@ -279,7 +301,7 @@ function Test-ValidWinGetPackage {
         return $false
     }
 
-    if (-not ($PackageId -match '^[A-Za-z0-9][A-Za-z0-9\._-]+$')) {
+    if (-not (Test-WinGetPackageIdFormat -PackageId $PackageId)) {
         return $false
     }
 
@@ -327,7 +349,13 @@ function Test-ArgumentSafety {
     # are accepted -- an ASCII-only allowlist here silently rejected e.g. Chinese queries. Shell
     # metacharacters, control characters, and path traversal are still rejected by the dedicated
     # checks above, so widening the letter/digit class does not weaken argument safety.
-    $safeValuePattern = '^[\p{L}\p{M}\p{N}\._\-:/\\@=,+%\*\?\&#\s]+$'
+    #
+    # Arguments are handed to winget.exe through ProcessStartInfo (UseShellExecute = $false) and
+    # quoted by ConvertTo-WinGetArgumentString, so no shell ever interprets them. '&', parentheses,
+    # apostrophes and brackets are therefore ordinary characters (AT&T, "Visual Studio (2022)",
+    # O'Reilly, C:\Program Files (x86)\...). Command separators, redirection, braces and backticks
+    # stay rejected because the same values are also embedded in generated scripts.
+    $safeValuePattern = '^[\p{L}\p{M}\p{N}\._\-:/\\@=,+%\*\?&#\s''\(\)\[\]~]+$'
     $safeSwitchPattern = '^--?[A-Za-z0-9\-]+$'
 
     for ($i = 0; $i -lt $Arguments.Count; $i++) {
@@ -347,7 +375,7 @@ function Test-ArgumentSafety {
             continue
         }
 
-        if ($arg -match '[;&|`<>\{\}]') {
+        if ($arg -match '[;|`<>\{\}]') {
             $errorMsg = "Potentially unsafe shell metacharacter detected in argument: '$arg'."
             Write-LogMessage $errorMsg -Level Error -ShowPopup $true
             throw $errorMsg
@@ -367,7 +395,16 @@ function Test-ArgumentSafety {
         }
 
         if ($arg.StartsWith('-')) {
-            if ($arg -notmatch $safeSwitchPattern) {
+            # --switch or --switch=value (e.g. --source=winget, --location=C:\Program Files\X).
+            $switchName = $arg
+            $switchValue = $null
+            $equalsIndex = $arg.IndexOf('=')
+            if ($equalsIndex -gt 0) {
+                $switchName = $arg.Substring(0, $equalsIndex)
+                $switchValue = $arg.Substring($equalsIndex + 1)
+            }
+            if ($switchName -notmatch $safeSwitchPattern -or
+                (-not [string]::IsNullOrEmpty($switchValue) -and $switchValue -notmatch $safeValuePattern)) {
                 $errorMsg = "Unsupported or unsafe switch format detected: '$arg'."
                 Write-LogMessage $errorMsg -Level Error -ShowPopup $true
                 throw $errorMsg
@@ -607,11 +644,15 @@ function ConvertFrom-WinGetTable {
             return $false
         }
 
+        # A separator is a run of dashes. Short runs are legitimate: a single-column table such as
+        # `winget show --versions` draws a separator only as wide as its widest value.
+        $separatorPattern = '^\s*-{3,}\s*$|^\s*-{10,}'
+
         $headerLine = $null
         $headerIndex = -1
         $dataStartIndex = -1
         for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($lines[$i] -match '^\s*-{10,}') {
+            if ($lines[$i] -match $separatorPattern) {
                 $headerIndex = $i - 1
                 $dataStartIndex = $i + 1
                 if ($headerIndex -ge 0) {
@@ -620,6 +661,12 @@ function ConvertFrom-WinGetTable {
                 }
             }
         }
+
+        # The line directly above the first separator is the header of whatever table this is
+        # (Name/Argument/Explicit for `source list`, Field/Value, Feature/Status/..., Version).
+        $anchoredHeaderLine = $headerLine
+        $anchoredHeaderIndex = $headerIndex
+        $anchoredDataStart = $dataStartIndex
 
         # Fallback: separator landed at index 0 or the found "header" is actually a dash-line
         # (CR-overwrite edge case where the separator was the longest segment and replaced
@@ -636,7 +683,7 @@ function ConvertFrom-WinGetTable {
                     # Find separator after header to determine data start
                     $dataStartIndex = $headerIndex + 1
                     for ($j = $headerIndex + 1; $j -lt $lines.Count; $j++) {
-                        if ($lines[$j] -match '^\s*-{10,}') {
+                        if ($lines[$j] -match $separatorPattern) {
                             $dataStartIndex = $j + 1
                             break
                         }
@@ -644,6 +691,16 @@ function ConvertFrom-WinGetTable {
                     break
                 }
             }
+        }
+
+        # No Name/Id header anywhere: this is a different winget table. Trust the separator-anchored
+        # header as long as it is real text rather than another run of dashes.
+        if ($headerIndex -lt 0 -and $anchoredHeaderIndex -ge 0 -and
+            -not [string]::IsNullOrWhiteSpace($anchoredHeaderLine) -and
+            $anchoredHeaderLine -notmatch $separatorPattern) {
+            $headerLine = $anchoredHeaderLine
+            $headerIndex = $anchoredHeaderIndex
+            $dataStartIndex = $anchoredDataStart
         }
 
         if ($headerIndex -lt 0 -or [string]::IsNullOrWhiteSpace($headerLine)) {
@@ -876,10 +933,13 @@ function Test-TransientWinGetFailure {
         'temporar(?:y|ily)',
         'service.{0,10}unavailable',
         'rate.{0,10}limit',
-        '\b503\b',
-        '\b429\b',
+        # HTTP status codes only -- not a segment of a version number such as 6.0.503.
+        '(?<![\d.])503(?!\.?\d)',
+        '(?<![\d.])429(?!\.?\d)',
         'failed.{0,10}open.{0,10}source',
-        'windows.{0,10}error.{0,10}(?:2|3|1460)'
+        # ERROR_TIMEOUT only. Windows errors 2/3 (file/path not found) are permanent, and a
+        # greedy ".{0,10}" used to let "0x80070002" or "3010" satisfy the old pattern.
+        'windows.{0,10}error\s*:?\s*1460\b'
     )
     $pattern = $transientPatterns -join '|'
     if ($text -match $pattern) {
@@ -888,6 +948,105 @@ function Test-TransientWinGetFailure {
 
     return $false
 
+}
+
+<#
+.SYNOPSIS
+    Writes text to a file as UTF-8 without a byte-order mark, identically on every runtime.
+.DESCRIPTION
+    `Set-Content -Encoding UTF8` emits a BOM on Windows PowerShell 5.1 (and none on PowerShell 7),
+    which strict JSON readers reject. The path is resolved against the PowerShell location, not the
+    process working directory that .NET would use.
+.PARAMETER Path
+    Destination file (created or overwritten).
+.PARAMETER Content
+    Text to write.
+#>
+function Write-Utf8NoBomFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string]$Content
+    )
+
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $encoding = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($fullPath, [string]$Content, $encoding)
+}
+
+<#
+.SYNOPSIS
+    Determines whether a non-zero WinGet result says the winget service itself is unhealthy.
+.DESCRIPTION
+    The circuit breaker exists to stop hammering a broken winget/source/network. Most non-zero
+    exits are not that: "no packages found", "no applicable update", "already installed", a hash
+    mismatch or an installer's own failure all prove winget is up and answering. Only source,
+    service, network and timeout failures count against the breaker.
+.PARAMETER ExitCode
+    The process exit code.
+.PARAMETER ErrorMessage
+    Combined stdout/stderr text from the command.
+#>
+function Test-WinGetServiceFailure {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [int]$ExitCode,
+        [string]$ErrorMessage
+    )
+
+    if ($ExitCode -eq 0) {
+        return $false
+    }
+
+    # Names per winget-cli doc/windows/package-manager/winget/returnCodes.md
+    $serviceExitCodes = @(
+        -1978335231,  # 0x8A150001 INTERNAL_ERROR
+        -1978335221,  # 0x8A15000B SOURCES_INVALID
+        -1978335217,  # 0x8A15000F SOURCE_DATA_MISSING
+        -1978335175,  # 0x8A150039 RESTSOURCE_INVALID_DATA
+        -1978335173,  # 0x8A15003B RESTAPI_INTERNAL_ERROR
+        -1978335169,  # 0x8A15003F SOURCE_DATA_INTEGRITY_FAILURE
+        -1978335163,  # 0x8A150045 SOURCE_OPEN_FAILED
+        -1978335157,  # 0x8A15004B FAILED_TO_OPEN_ALL_SOURCES
+        -1978335123,  # 0x8A15006D SERVICE_UNAVAILABLE
+        -1978335106,  # 0x8A15007E SQLITE_CONNECTION_TERMINATED
+        -1978334969   # 0x8A150107 INSTALL_NO_NETWORK
+    )
+    if ($ExitCode -in $serviceExitCodes) {
+        return $true
+    }
+
+    return (Test-TransientWinGetFailure -ExitCode $ExitCode -ErrorMessage $ErrorMessage)
+}
+
+<#
+.SYNOPSIS
+    Resolves the full path of winget.exe, or $null when it is not installed.
+.DESCRIPTION
+    Only an application match counts (a function or alias named winget must not be launched via
+    ProcessStartInfo). Falls back to the per-user App Execution Alias location, which is often
+    absent from the PATH of elevated or scheduled-task sessions.
+#>
+function Get-WinGetExecutablePath {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param()
+
+    $command = Get-Command -Name 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($command -and -not [string]::IsNullOrWhiteSpace([string]$command.Source)) {
+        return [string]$command.Source
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+        if (Test-Path -LiteralPath $aliasPath -PathType Leaf) {
+            return $aliasPath
+        }
+    }
+
+    return $null
 }
 
 <#
@@ -912,7 +1071,9 @@ function Get-CommandTimeoutSeconds {
         $FallbackSeconds = [int][AppConfiguration]::Timeouts[$TimeoutKey]
     }
 
-    $envKey = "WINGETAPP_TIMEOUT_" + ($TimeoutKey.ToUpper())
+    # ToUpperInvariant: under tr-TR "i" upper-cases to the dotted capital I, which would never
+    # match the variable name the user actually set.
+    $envKey = "WINGETAPP_TIMEOUT_" + ($TimeoutKey.ToUpperInvariant())
     $envValue = [Environment]::GetEnvironmentVariable($envKey)
     if (-not [string]::IsNullOrWhiteSpace($envValue)) {
         $parsed = 0
@@ -1320,8 +1481,16 @@ function Invoke-WinGetCommandSync {
             }
         }
         else {
+            $combinedText = (($result.StandardOutput, $result.StandardError) -join [Environment]::NewLine)
             if (-not $SkipCircuitBreaker) {
-                Register-CircuitBreakerFailure -Context "WinGetExitCode_$($result.ExitCode)"
+                if (Test-WinGetServiceFailure -ExitCode $result.ExitCode -ErrorMessage $combinedText) {
+                    Register-CircuitBreakerFailure -Context "WinGetExitCode_$($result.ExitCode)"
+                }
+                else {
+                    # winget answered with a package-level result (no match, already installed, hash
+                    # mismatch, ...). That proves it is responsive, so it ends any failure streak.
+                    Register-CircuitBreakerSuccess
+                }
             }
             return @{
                 Success = $false
@@ -1329,7 +1498,7 @@ function Invoke-WinGetCommandSync {
                 Output = $result.StandardOutput
                 Error = $result.StandardError
                 Attempt = $Attempt
-                IsTransient = Test-TransientWinGetFailure -ExitCode $result.ExitCode -ErrorMessage (($result.StandardOutput, $result.StandardError) -join [Environment]::NewLine)
+                IsTransient = Test-TransientWinGetFailure -ExitCode $result.ExitCode -ErrorMessage $combinedText
             }
         }
     }
@@ -1391,6 +1560,11 @@ function Invoke-WinGetCommand {
         [switch]$SkipCircuitBreaker
     )
 
+    # Only a failure that happens once winget has actually been launched says anything about the
+    # service. Rejected arguments, a refusal while the breaker is open and a missing executable
+    # are the caller's or the machine's problem and must not feed (or extend) the breaker.
+    $winGetLaunched = $false
+
     try {
         $logArguments = Protect-WinGetArgumentsForLog -Arguments $Arguments
         Write-Debug "Running WinGet command: winget $($logArguments -join ' ')"
@@ -1407,7 +1581,7 @@ function Invoke-WinGetCommand {
             Add-ObservabilityMetric -MetricName "CommandsExecuted"
         }
 
-        $wingetPath = (Get-Command winget.exe -ErrorAction SilentlyContinue).Source
+        $wingetPath = Get-WinGetExecutablePath
         if ([string]::IsNullOrWhiteSpace($wingetPath)) {
             # A missing winget executable is an environment/configuration problem, not a
             # transient service failure. Recording a circuit-breaker failure here would trip
@@ -1419,6 +1593,7 @@ function Invoke-WinGetCommand {
         $argString = ConvertTo-WinGetArgumentString -Arguments $Arguments
 
         if ($Async -or $NoWait) {
+            $winGetLaunched = $true
             $job = Start-WinGetAsyncJob -WingetPath $wingetPath -ArgumentString $argString -TimeoutSeconds $TimeoutSeconds
             if ($NoWait) {
                 return $job
@@ -1441,10 +1616,17 @@ function Invoke-WinGetCommand {
             }
 
             if (-not $syncResult.IsTransient -or $currentAttempt -ge $RetryCount) {
+                # winget prints most of its failure text ("No package found matching input
+                # criteria.", "No installed package found...") on stdout and leaves stderr empty,
+                # so fall back to stdout or callers would see a blank error message.
+                $failureMessage = $syncResult.Error
+                if ([string]::IsNullOrWhiteSpace($failureMessage) -and -not [string]::IsNullOrWhiteSpace($syncResult.Output)) {
+                    $failureMessage = ([string]$syncResult.Output).Trim()
+                }
                 return @{
                     Success = $false
                     Output = $syncResult.Output
-                    ErrorMessage = $syncResult.Error
+                    ErrorMessage = $failureMessage
                     ExitCode = $syncResult.ExitCode
                 }
             }
@@ -1461,12 +1643,10 @@ function Invoke-WinGetCommand {
         if (Get-Command -Name Add-ObservabilityMetric -ErrorAction SilentlyContinue) {
             Add-ObservabilityMetric -MetricName "CommandFailures"
         }
-        # A missing winget executable is an environment/configuration problem, not a transient
-        # service failure. The "not found" throw above is caught here, so it must be excluded
-        # from circuit-breaker accounting; otherwise the breaker trips on the first call and
-        # masks the real "winget not installed" error for every subsequent command.
-        $isMissingExecutable = $_.Exception.Message -like '*executable not found*'
-        if (-not $SkipCircuitBreaker -and -not $isMissingExecutable) {
+        # Everything thrown before winget was launched (argument rejection, breaker already open,
+        # winget not installed) is excluded from circuit-breaker accounting; otherwise a few bad
+        # search terms trip the breaker and then every refused call restarts the cooldown.
+        if (-not $SkipCircuitBreaker -and $winGetLaunched) {
             Register-CircuitBreakerFailure -Context "Exception"
         }
         return @{ Success = $false; ErrorMessage = $_.Exception.Message; ExitCode = -1 }
@@ -1682,6 +1862,46 @@ function New-ApplicationInfoFromParsedRow {
     # so StateLabel would be stale if IsInstalled was set after construction.
     $app.UpdateComputedProperties()
 
+    return $app
+}
+
+<#
+.SYNOPSIS
+    Rebuilds a live [ApplicationInfo] from a property bag that crossed a job/runspace boundary.
+.DESCRIPTION
+    Start-Job (search, refresh) returns class instances as "Deserialized.ApplicationInfo" property
+    bags. Those do not bind to [ApplicationInfo] parameters and have no methods, so Install,
+    Uninstall, Show Details and Download silently did nothing for rows that came from a search.
+    Live objects are returned unchanged; null or rows without a package id yield $null.
+.PARAMETER InputObject
+    The live or deserialized application.
+#>
+function ConvertTo-LiveApplicationInfo {
+    [CmdletBinding()]
+    [OutputType([ApplicationInfo])]
+    param([AllowNull()]$InputObject)
+
+    if ($null -eq $InputObject) { return $null }
+    if ($InputObject -is [ApplicationInfo]) { return $InputObject }
+    if (-not $InputObject.PSObject.Properties['PackageId'] -or [string]::IsNullOrWhiteSpace([string]$InputObject.PackageId)) {
+        return $null
+    }
+
+    $name = ''
+    if ($InputObject.PSObject.Properties['Name']) { $name = [string]$InputObject.Name }
+    $app = [ApplicationInfo]::new($name, ([string]$InputObject.PackageId).Trim())
+
+    foreach ($field in @('Category', 'Priority', 'CurrentVersion', 'AvailableVersion', 'DesiredVersion', 'Publisher', 'Source')) {
+        if ($InputObject.PSObject.Properties[$field] -and -not [string]::IsNullOrEmpty([string]$InputObject.$field)) {
+            $app.$field = [string]$InputObject.$field
+        }
+    }
+    foreach ($flag in @('HasUpdate', 'IsInstalled', 'IsInMyList', 'IsSelected')) {
+        if ($InputObject.PSObject.Properties[$flag]) {
+            $app.$flag = [bool]$InputObject.$flag
+        }
+    }
+    $app.UpdateComputedProperties()
     return $app
 }
 

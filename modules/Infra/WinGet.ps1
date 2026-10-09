@@ -22,6 +22,71 @@ function Test-WinGetElevatedSession {
     }
 }
 
+<#
+.SYNOPSIS
+    Builds the command line that restarts the application elevated with the same options.
+.DESCRIPTION
+    The relaunch used to pass only -UIMode, silently dropping -JsonFilePath, -ShowDiscoveredApps and
+    -DebugMode. Switches are forwarded when set; values are quoted for the Windows command line.
+.PARAMETER ScriptPath
+    The entry script to run.
+.PARAMETER BoundParameters
+    The entry script's $PSBoundParameters.
+.PARAMETER UIMode
+    Interface mode to pass explicitly.
+#>
+function Get-ElevationRelaunchArguments {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param(
+        [Parameter(Mandatory)][string]$ScriptPath,
+        [hashtable]$BoundParameters = @{},
+        [string]$UIMode = 'GUI'
+    )
+
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($fixed in @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath, '-UIMode', $UIMode)) {
+        [void]$parts.Add($fixed)
+    }
+
+    foreach ($name in @($BoundParameters.Keys | Sort-Object)) {
+        if ($name -eq 'UIMode') { continue }
+        $value = $BoundParameters[$name]
+        if ($null -eq $value) { continue }
+
+        if ($value -is [System.Management.Automation.SwitchParameter] -or $value -is [bool]) {
+            if ([bool]$value) { [void]$parts.Add("-$name") }
+            continue
+        }
+
+        [void]$parts.Add("-$name")
+        [void]$parts.Add((@($value) | ForEach-Object { [string]$_ }) -join ',')
+    }
+
+    return (ConvertTo-WinGetArgumentString -Arguments $parts.ToArray())
+}
+
+<#
+.SYNOPSIS
+    The PowerShell executable to restart the application with (the one running now).
+#>
+function Get-ElevationHostExecutable {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param()
+
+    try {
+        $path = (Get-Process -Id $PID -ErrorAction Stop).Path
+        if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path)) {
+            return $path
+        }
+    }
+    catch {
+        Write-Debug "Could not resolve the current PowerShell executable: $($_.Exception.Message)"
+    }
+    return 'powershell.exe'
+}
+
 function Request-Elevation {
     [CmdletBinding()]
     [OutputType([System.Boolean])]
@@ -56,8 +121,10 @@ function Request-Elevation {
                 }
 
                 if (-not [string]::IsNullOrWhiteSpace($scriptPath) -and (Test-Path -LiteralPath $scriptPath)) {
-                    $startArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`" -UIMode $UIMode"
-                    Start-Process powershell -Verb RunAs -ArgumentList $startArgs
+                    $boundParameters = @{}
+                    if ($script:ApplicationBoundParameters) { $boundParameters = $script:ApplicationBoundParameters }
+                    $startArgs = Get-ElevationRelaunchArguments -ScriptPath $scriptPath -BoundParameters $boundParameters -UIMode $UIMode
+                    Start-Process -FilePath (Get-ElevationHostExecutable) -Verb RunAs -ArgumentList $startArgs
                     exit 0
                 }
             }

@@ -42,8 +42,9 @@ Run `. .\winget-gui-manager.ps1` and read the printed help for the full paramete
 ## Development
 
 ```powershell
-# Run the test suite
-Invoke-Pester -Path tests
+# Run the test suite (needs Pester 5+; Windows ships 3.4, which cannot run these tests).
+#   Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+.\scripts\Invoke-Tests.ps1
 
 # Full validation: structure, syntax parse of every .ps1, PSScriptAnalyzer, Pester
 .\scripts\validate-repo.ps1
@@ -66,7 +67,18 @@ script's single shared scope, in the fixed order listed in `$requiredModules`.
 State is a thread-safe `ApplicationState` singleton (`$Script:State`). All winget
 CLI calls funnel through one pipeline (Utilities → Parser → Services) with argument
 validation, retry, and a circuit breaker. The WPF GUI is built in code (no XAML
-files). See [CLAUDE.md](CLAUDE.md) and [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+files). See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
+
+## Environment variables
+
+| Variable | Effect |
+| --- | --- |
+| `WINGETAPP_DEPLOYMENT_POLICY` | Path to a deployment policy JSON file, loaded at start-up. If it is set but the file is missing or invalid, deployment preflight fails closed. |
+| `WINGETAPP_TIMEOUT_<KEY>` | Overrides a winget timeout in seconds, e.g. `WINGETAPP_TIMEOUT_WINGETINSTALL=3600` (keys: `WINGETVERSION`, `WINGETCAPABILITY`, `WINGETLIST`, `WINGETSEARCH`, `WINGETINSTALL`, `WINGETIMPORT`, `WINGETDOWNLOAD`, `WINGETCONFIGURE`). |
+| `WINGETAPP_TELEMETRY_OPTOUT=1` | Disables the local observability event log. |
+| `WINGETAPP_REQUIRE_INTEGRITY=1` | Refuses to start unless `manifest.json` verifies every module. |
+| `WINGETAPP_SEARCH_MAX_RESULTS` | Caps the number of search results (default 500, maximum 2000). |
+| `WINGETAPP_PACKAGE_CACHE_ROOT` | Location of the offline installer cache. |
 
 ## License
 

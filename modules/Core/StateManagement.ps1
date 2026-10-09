@@ -158,7 +158,12 @@ class ApplicationState {
     [System.Diagnostics.Stopwatch]$PerformanceTimer = [System.Diagnostics.Stopwatch]::StartNew()
     [System.Collections.Generic.List[object]]$PerformanceMetrics = [System.Collections.Generic.List[object]]::new()
 
-    [void]RecordMetric([string]$operation, [double]$durationMs, [bool]$success = $true) {
+    # PowerShell classes ignore default parameter values, so the optional argument is an overload.
+    [void]RecordMetric([string]$operation, [double]$durationMs) {
+        $this.RecordMetric($operation, $durationMs, $true)
+    }
+
+    [void]RecordMetric([string]$operation, [double]$durationMs, [bool]$success) {
         $metric = @{
             Operation = $operation
             DurationMs = $durationMs

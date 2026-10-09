@@ -64,12 +64,18 @@ function Test-SourcePolicyMatch {
     [CmdletBinding()]
     [OutputType([System.Boolean])]
     param(
-        [Parameter(Mandatory)][string]$Source,
+        [Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string]$Source,
         [string[]]$AllowedSources,
         [string[]]$AllowedPatterns
     )
 
-    $normalizedSource = $Source.Trim().ToLower()
+    # An unknown source can never satisfy an allowlist. Returning $false (rather than failing
+    # parameter binding) lets callers report a policy violation instead of crashing.
+    if ([string]::IsNullOrWhiteSpace($Source)) {
+        return $false
+    }
+
+    $normalizedSource = $Source.Trim().ToLowerInvariant()
     if ($AllowedSources -contains $normalizedSource) {
         return $true
     }
@@ -280,10 +286,12 @@ function Test-SafePathPolicy {
         throw "Path '$Path' is outside the allowed base directory"
     }
 
-    # Check for reparse points (symlinks, junctions)
+    # Check for reparse points (symlinks, junctions). Every filesystem probe here is -LiteralPath:
+    # with -Path, "[" and "]" are wildcard syntax, so a name such as "list [2026].json" was reported as
+    # missing and a junction named "[link]" was never seen (its parent walk saw "no such directory").
     if (-not $AllowReparsePoints) {
-        if (Test-Path $fullPath) {
-            $targetItem = Get-Item -Path $fullPath -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $fullPath) {
+            $targetItem = Get-Item -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue
             if ($targetItem -and ($targetItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
                 throw "Path '$Path' is a reparse point which is not allowed"
             }
@@ -294,8 +302,8 @@ function Test-SafePathPolicy {
             # first non-existent level (I5): for -AllowNonExisting artifact paths the immediate
             # parent may not exist yet while an existing junction sits higher up -- stopping early
             # left that junction uninspected, so a write could escape the allowed base.
-            if (Test-Path $parent) {
-                $item = Get-Item $parent -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $parent) {
+                $item = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
                 if ($item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
                     throw "Path '$Path' contains a reparse point which is not allowed"
                 }
@@ -308,12 +316,12 @@ function Test-SafePathPolicy {
         }
     }
 
-    if (-not $AllowNonExisting -and -not (Test-Path $fullPath)) {
+    if (-not $AllowNonExisting -and -not (Test-Path -LiteralPath $fullPath)) {
         throw "Path does not exist: $Path"
     }
 
     # Check if path is a directory when AllowDirectory is not set
-    if (-not $AllowDirectory -and (Test-Path $fullPath -PathType Container)) {
+    if (-not $AllowDirectory -and (Test-Path -LiteralPath $fullPath -PathType Container)) {
         throw "Path is a directory, not a file: $Path"
     }
 
@@ -353,34 +361,67 @@ function Get-DeploymentPolicy {
 #>
 function Import-DeploymentPolicy {
     [CmdletBinding()]
-    param([string]$PolicyPath)
+    param(
+        [string]$PolicyPath,
+        # The caller explicitly asked for this file: a missing file is an error, not "use the defaults".
+        [switch]$Required
+    )
+
+    # Any failure while loading leaves a policy that Test-DeploymentPreflight refuses (PolicyLoadError is set).
+    # Previously the "restrictive" overrides were never consulted, so a corrupt policy file silently
+    # produced the open default policy.
+    function Set-DeploymentPolicyLoadFailure {
+        param([string]$Reason)
+        Write-LogMessage "Deployment policy could not be loaded: $Reason" -Level Error
+        $failed = Get-DefaultDeploymentPolicy
+        $failed.RequireElevationForInstall = $true
+        $failed.RequireElevationForUninstall = $true
+        $failed.EnforceAllowlistedPackages = $true
+        $failed.PolicyLoadError = $Reason
+        $Script:State.DeploymentPolicy = $failed
+    }
 
     $defaultPolicy = Get-DefaultDeploymentPolicy
 
-    if (-not $PolicyPath -or -not (Test-Path $PolicyPath)) {
-        $Script:State.DeploymentPolicy = $defaultPolicy
+    if ([string]::IsNullOrWhiteSpace($PolicyPath)) {
+        if ($Required) {
+            Set-DeploymentPolicyLoadFailure -Reason 'No policy file path was given.'
+        }
+        else {
+            $Script:State.DeploymentPolicy = $defaultPolicy
+        }
         return
     }
 
-    # SECURITY FIX: Load content FIRST, then verify signature on loaded bytes
-    $content = Get-Content -Path $PolicyPath -Raw -Encoding UTF8 -ErrorAction Stop
-
-    if ($defaultPolicy.RequireSignedPolicyFile) {
-        # Verify signature on original file directly to avoid race conditions
-        $signature = Get-AuthenticodeSignature -FilePath $PolicyPath
-        if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
-            throw "Deployment policy signature is '$($signature.Status)'. A valid signature is required."
+    if (-not (Test-Path -LiteralPath $PolicyPath -PathType Leaf)) {
+        if ($Required) {
+            Set-DeploymentPolicyLoadFailure -Reason "Policy file not found: $PolicyPath"
         }
-        # Optional: verify signer certificate thumbprint
-        if ($defaultPolicy.SignatureThumbprint) {
-            $actualThumbprint = if ($signature.SignerCertificate) { ($signature.SignerCertificate.Thumbprint -replace '\s', '').ToUpperInvariant() } else { '' }
-            if ($actualThumbprint -ne $defaultPolicy.SignatureThumbprint) {
-                throw "Policy file signed by untrusted certificate."
-            }
+        else {
+            $Script:State.DeploymentPolicy = $defaultPolicy
         }
+        return
     }
 
     try {
+        # SECURITY FIX: Load content FIRST, then verify signature on loaded bytes
+        $content = Get-Content -LiteralPath $PolicyPath -Raw -Encoding UTF8 -ErrorAction Stop
+
+        if ($defaultPolicy.RequireSignedPolicyFile) {
+            # Verify signature on original file directly to avoid race conditions
+            $signature = Get-AuthenticodeSignature -LiteralPath $PolicyPath
+            if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+                throw "Deployment policy signature is '$($signature.Status)'. A valid signature is required."
+            }
+            # Optional: verify signer certificate thumbprint
+            if ($defaultPolicy.SignatureThumbprint) {
+                $actualThumbprint = if ($signature.SignerCertificate) { ($signature.SignerCertificate.Thumbprint -replace '\s', '').ToUpperInvariant() } else { '' }
+                if ($actualThumbprint -ne $defaultPolicy.SignatureThumbprint) {
+                    throw "Policy file signed by untrusted certificate."
+                }
+            }
+        }
+
         # SECURITY FIX: Add size and depth limits before parsing
         if ($content.Length -gt 10MB) {
             throw "Policy file is too large (max 10MB)"
@@ -402,20 +443,38 @@ function Import-DeploymentPolicy {
             if ($merged.PSObject.Properties[$prop.Name]) {
                 $merged.$($prop.Name) = $prop.Value
             }
+            else {
+                # A typo such as "AllowedSourcez" would otherwise leave the real setting at its default.
+                Write-LogMessage "Deployment policy: unknown setting '$($prop.Name)' was ignored." -Level Warning
+            }
         }
 
         $Script:State.DeploymentPolicy = $merged
         Write-LogMessage "Deployment policy loaded from: $PolicyPath" -Level Info
     }
     catch {
-        Write-LogMessage "Failed to parse deployment policy: $($_.Exception.Message)" -Level Error
-        # Fail-closed: override to restrictive policy when parsing fails
-        $defaultPolicy.RequireElevationForInstall = $true
-        $defaultPolicy.RequireElevationForUninstall = $true
-        $defaultPolicy.EnforceAllowlistedPackages = $true
-        $defaultPolicy.PolicyLoadError = $_.Exception.Message
-        $Script:State.DeploymentPolicy = $defaultPolicy
+        Set-DeploymentPolicyLoadFailure -Reason $_.Exception.Message
     }
+}
+
+<#
+.SYNOPSIS
+    Loads the deployment policy named by the WINGETAPP_DEPLOYMENT_POLICY environment variable.
+.DESCRIPTION
+    Startup hook. When the variable is not set the built-in policy stays in effect. When it is set,
+    the file must load: a missing or invalid file produces a fail-closed policy (see PolicyLoadError)
+    rather than silently falling back to the open default.
+#>
+function Initialize-DeploymentPolicyFromEnvironment {
+    [CmdletBinding()]
+    param()
+
+    $policyPath = $env:WINGETAPP_DEPLOYMENT_POLICY
+    if ([string]::IsNullOrWhiteSpace($policyPath)) {
+        return
+    }
+
+    Import-DeploymentPolicy -PolicyPath $policyPath -Required
 }
 
 <#
@@ -450,26 +509,60 @@ function Test-DeploymentPreflight {
     $requiresElevation = $false
     $isElevated = Test-IsElevatedSession
 
+    # Read a list-valued policy field that older or hand-built policy objects may not define.
+    $policyList = {
+        param([string[]]$Names)
+        $items = [System.Collections.Generic.List[string]]::new()
+        foreach ($name in $Names) {
+            if ($policy.PSObject.Properties[$name]) {
+                foreach ($entry in @($policy.$name)) {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$entry)) { [void]$items.Add([string]$entry) }
+                }
+            }
+        }
+        return , $items.ToArray()
+    }
+    # Every list the policy declares counts: the *Patterns variants and AllowlistedPackagePatterns used to
+    # be read from the file and then never consulted.
+    $blocklist = & $policyList @('PackageBlocklist', 'PackageBlocklistPatterns')
+    $allowlistNames = @('PackageAllowlist', 'PackageAllowlistPatterns')
+    if ($policy.PSObject.Properties['EnforceAllowlistedPackages'] -and $policy.EnforceAllowlistedPackages) {
+        $allowlistNames += 'AllowlistedPackagePatterns'
+    }
+    $allowlist = & $policyList $allowlistNames
+
+    # A policy that failed to load must not be mistaken for "no restrictions".
+    if ($policy.PSObject.Properties['PolicyLoadError'] -and -not [string]::IsNullOrWhiteSpace([string]$policy.PolicyLoadError)) {
+        [void]$errors.Add("Deployment policy could not be loaded ($($policy.PolicyLoadError)); refusing to proceed without it.")
+    }
+
     foreach ($app in $Applications) {
-        # Source policy check
-        $sourceAllowed = Test-SourcePolicyMatch -Source $app.Source -AllowedSources $policy.AllowedSources -AllowedPatterns $policy.AllowedSourcePatterns
+        # Source policy check. Lists saved without a source, console JSON input and search rows can
+        # all arrive with an empty Source; with no --source winget resolves the id from its default
+        # source, so that is what the policy is evaluated against (a strict policy that does not
+        # allow 'winget' still rejects them).
+        $appSource = [string]$app.Source
+        if ([string]::IsNullOrWhiteSpace($appSource) -or $appSource.Trim().Equals('unknown', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $appSource = 'winget'
+        }
+        $sourceAllowed = Test-SourcePolicyMatch -Source $appSource -AllowedSources $policy.AllowedSources -AllowedPatterns $policy.AllowedSourcePatterns
         if (-not $sourceAllowed) {
-            $sourceViolations.Add($app.PackageId)
+            [void]$sourceViolations.Add($app.PackageId)
             continue
         }
 
         # Blocklist check
-        $isBlocked = Test-PackagePolicyMatch -PackageId $app.PackageId -Patterns $policy.PackageBlocklist
+        $isBlocked = Test-PackagePolicyMatch -PackageId $app.PackageId -Patterns $blocklist
         if ($isBlocked) {
-            $blocklistViolations.Add($app.PackageId)
+            [void]$blocklistViolations.Add($app.PackageId)
             continue
         }
 
         # Allowlist check (if allowlist is defined)
-        if ($policy.PackageAllowlist -and $policy.PackageAllowlist.Count -gt 0) {
-            $isAllowed = Test-PackagePolicyMatch -PackageId $app.PackageId -Patterns $policy.PackageAllowlist
+        if ($allowlist.Count -gt 0) {
+            $isAllowed = Test-PackagePolicyMatch -PackageId $app.PackageId -Patterns $allowlist
             if (-not $isAllowed) {
-                $allowlistViolations.Add($app.PackageId)
+                [void]$allowlistViolations.Add($app.PackageId)
                 continue
             }
         }
@@ -477,7 +570,7 @@ function Test-DeploymentPreflight {
         # Pinned version check
         if ($OperationType -eq "Install" -and $policy.RequirePinnedVersionForInstall) {
             if ([string]::IsNullOrWhiteSpace($app.DesiredVersion)) {
-                $pinnedVersionViolations.Add($app.PackageId)
+                [void]$pinnedVersionViolations.Add($app.PackageId)
             }
         }
 
@@ -490,24 +583,26 @@ function Test-DeploymentPreflight {
         }
     }
 
+    # ArrayList.Add() returns the new index; without [void] each call leaks an [int] into the
+    # function's output and callers received [Int32, Int32, ..., PSCustomObject] instead of the result.
     if ($requiresElevation -and -not $isElevated) {
-        $errors.Add("Operation requires administrator privileges but session is not elevated.")
+        [void]$errors.Add("Operation requires administrator privileges but session is not elevated.")
     }
 
     if ($sourceViolations.Count -gt 0) {
-        $errors.Add("Source policy violations: $($sourceViolations.Count) package(s) from unauthorized sources.")
+        [void]$errors.Add("Source policy violations: $($sourceViolations.Count) package(s) from unauthorized sources.")
     }
 
     if ($blocklistViolations.Count -gt 0) {
-        $errors.Add("Blocklist violations: $($blocklistViolations.Count) package(s) are blocked.")
+        [void]$errors.Add("Blocklist violations: $($blocklistViolations.Count) package(s) are blocked.")
     }
 
     if ($allowlistViolations.Count -gt 0) {
-        $errors.Add("Allowlist violations: $($allowlistViolations.Count) package(s) are not in the allowlist.")
+        [void]$errors.Add("Allowlist violations: $($allowlistViolations.Count) package(s) are not in the allowlist.")
     }
 
     if ($pinnedVersionViolations.Count -gt 0) {
-        $errors.Add("Pinned version violations: $($pinnedVersionViolations.Count) package(s) are missing required pinned install versions.")
+        [void]$errors.Add("Pinned version violations: $($pinnedVersionViolations.Count) package(s) are missing required pinned install versions.")
     }
 
     if ($warnings.Count -gt 0) {
@@ -518,7 +613,7 @@ function Test-DeploymentPreflight {
 
     return [PSCustomObject]@{
         OperationType           = $OperationType
-        ApplicationCount        = $Applications.Count
+        ApplicationCount        = @($Applications).Count
         RequiresElevation       = $requiresElevation
         IsElevated              = $isElevated
         Passed                  = $passed

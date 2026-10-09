@@ -1,5 +1,54 @@
 <#
 .SYNOPSIS
+    File extension for an entry of the export dialog's format list.
+#>
+function Get-ExportFormatExtension {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param([Parameter(Mandatory)][int]$FormatIndex)
+
+    switch ($FormatIndex) {
+        2 { return '.ps1' }
+        3 { return '.bat' }
+        4 { return '.csv' }
+        5 { return '.html' }
+        6 { return '.md' }
+        7 { return '.spdx.json' }
+        8 { return '.cdx.json' }
+        default { return '.json' }
+    }
+}
+
+<#
+.SYNOPSIS
+    Gives the export file name the extension of the selected format.
+.DESCRIPTION
+    The dialog used to keep "exported-apps.json" whatever format was chosen, so a script, batch file or
+    SBOM was written into a ".json" file. Only a name that already ends in one of the dialog's own
+    extensions is changed; a name the user typed with another extension is left alone.
+#>
+function Set-ExportPathExtension {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param(
+        [AllowEmptyString()][string]$Path,
+        [Parameter(Mandatory)][int]$FormatIndex
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $Path }
+
+    $known = '\.(spdx\.json|cdx\.json|json|ps1|bat|csv|html|md)$'
+    $directory = [System.IO.Path]::GetDirectoryName($Path)
+    $fileName = [System.IO.Path]::GetFileName($Path)
+    if ($fileName -notmatch $known) { return $Path }
+
+    $newName = ($fileName -replace $known, '') + (Get-ExportFormatExtension -FormatIndex $FormatIndex)
+    if ([string]::IsNullOrEmpty($directory)) { return $newName }
+    return (Join-Path $directory $newName)
+}
+
+<#
+.SYNOPSIS
     Opens the Export Installed Applications dialog (GUI entry point).
 .DESCRIPTION
     Primary GUI entry point for exporting installed applications in native
@@ -67,7 +116,10 @@ function Show-ExportInstalledAppsDialog {
         ) | Out-Null
         $pathTextBox = New-Object System.Windows.Controls.TextBox -Property @{ HorizontalAlignment = "Stretch" }
         $pathTextBox.Text = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'exported-apps.json'
-        $browseBtn = New-Object System.Windows.Controls.Button -Property @{ Content = "Browse..."; Padding = "$([AppConfiguration]::Spacing.M),$([AppConfiguration]::Spacing.S)"; Margin = "$([AppConfiguration]::Spacing.S),0,0,0"; MinWidth = 96 }
+        $formatCombo.Add_SelectionChanged({
+            $pathTextBox.Text = Set-ExportPathExtension -Path $pathTextBox.Text -FormatIndex $formatCombo.SelectedIndex
+        })
+        $browseBtn =New-Object System.Windows.Controls.Button -Property @{ Content = "Browse..."; Padding = "$([AppConfiguration]::Spacing.M),$([AppConfiguration]::Spacing.S)"; Margin = "$([AppConfiguration]::Spacing.S),0,0,0"; MinWidth = 96 }
         $browseBtn.Add_Click({
             $dialog = New-Object Microsoft.Win32.SaveFileDialog -Property @{
                 Filter = "JSON Files (*.json)|*.json|CSV Files (*.csv)|*.csv|HTML Files (*.html)|*.html|Markdown Files (*.md)|*.md|PowerShell Scripts (*.ps1)|*.ps1|Batch Files (*.bat)|*.bat"
@@ -202,7 +254,12 @@ function Show-ExportInstalledAppsDialog {
                         }
                     }
                     else {
-                        $apps = @(Get-InstalledApplication)
+                        # $null = discovery failed; @($null) would export one empty record as "success".
+                        $discoveredApps = Get-InstalledApplication
+                        if ($null -eq $discoveredApps) {
+                            throw "Could not read the installed applications from winget."
+                        }
+                        $apps = @($discoveredApps)
                         if (-not [string]::IsNullOrWhiteSpace($SourceFilter)) {
                             $apps = @($apps | Where-Object { $_.Source -eq $SourceFilter })
                         }

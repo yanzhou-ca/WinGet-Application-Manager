@@ -35,8 +35,17 @@ class PerformanceMonitor {
     [int]$AggregationIntervalSeconds = 60
     [datetime]$LastAggregationTime = [datetime]::UtcNow
 
+    # PowerShell classes ignore default parameter values, so each optional argument is an overload.
+    [void]Record([string]$operation, [double]$durationMs) {
+        $this.Record($operation, $durationMs, $true, @{})
+    }
+
+    [void]Record([string]$operation, [double]$durationMs, [bool]$success) {
+        $this.Record($operation, $durationMs, $success, @{})
+    }
+
     # Record a metric
-    [void]Record([string]$operation, [double]$durationMs, [bool]$success = $true, [hashtable]$tags = @{}) {
+    [void]Record([string]$operation, [double]$durationMs, [bool]$success, [hashtable]$tags) {
         $metric = [PerformanceMetric]::new($operation, $durationMs, $success)
         $metric.Tags = $tags
 
@@ -134,8 +143,12 @@ class PerformanceMonitor {
         }
     }
 
+    [PerformanceMetric[]]GetRawMetrics() {
+        return $this.GetRawMetrics(1000)
+    }
+
     # Get raw metrics (for detailed analysis)
-    [PerformanceMetric[]]GetRawMetrics([int]$limit = 1000) {
+    [PerformanceMetric[]]GetRawMetrics([int]$limit) {
         $this.Lock.EnterReadLock()
         try {
             return $this.Metrics | Select-Object -Last $limit
@@ -145,8 +158,12 @@ class PerformanceMonitor {
         }
     }
 
+    [hashtable]GetOperationMetrics([string]$operation) {
+        return $this.GetOperationMetrics($operation, 300)
+    }
+
     # Get operation-specific metrics
-    [hashtable]GetOperationMetrics([string]$operation, [int]$timeWindowSeconds = 300) {
+    [hashtable]GetOperationMetrics([string]$operation, [int]$timeWindowSeconds) {
         $this.Lock.EnterReadLock()
         try {
             $cutoffTime = [datetime]::UtcNow.AddSeconds(-$timeWindowSeconds)
@@ -271,11 +288,17 @@ class PerformanceMonitor {
 class ResourceMonitor {
     [System.Diagnostics.PerformanceCounter[]]$Counters = @()
     [System.Collections.Generic.List[hashtable]]$Samples = [System.Collections.Generic.List[hashtable]]::new()
-    [System.Threading.Timer]$SamplingTimer
     [int]$MaxSamples = 3600  # 1 hour of samples at 1-second intervals
+    [int]$SamplingIntervalSeconds = 1
+    [bool]$IsSampling = $false
+    [datetime]$LastSampleUtc = [datetime]::MinValue
     hidden [System.Object]$SampleLock = [System.Object]::new()
 
     ResourceMonitor() {
+        $this.InitializeCounters()
+    }
+
+    hidden [void]InitializeCounters() {
         try {
             # Initialize performance counters
             $this.Counters = @(
@@ -293,34 +316,41 @@ class ResourceMonitor {
         }
     }
 
-    [void]StartSampling([int]$intervalSeconds = 1) {
-        # Prevent orphaned timer if StartSampling is called twice.
-        $this.StopSampling()
-
-        # The timer callback fires on a ThreadPool thread where a scriptblock's $this
-        # is NOT bound to this instance (it would be $null, so $this.SampleResources()
-        # throws and sampling silently dies). Pass the instance as the timer state and
-        # read it back through the callback parameter instead.
-        $this.SamplingTimer = [System.Threading.Timer]::new(
-            [System.Threading.TimerCallback] {
-                param($state)
-                $state.SampleResources()
-            },
-            $this,
-            0,
-            $intervalSeconds * 1000)
+    [void]StartSampling() {
+        $this.StartSampling(1)
     }
 
-    [void]StopSampling() {
-        if ($this.SamplingTimer) {
-            $this.SamplingTimer.Dispose()
-            $this.SamplingTimer = $null
+    # Sampling is pull-based: a sample is taken now and then again, when due, each time the stats are
+    # read. A System.Threading.Timer with a script-block callback cannot be used here -- the callback
+    # runs on a ThreadPool thread that has no PowerShell runspace, and on PowerShell 7 the resulting
+    # unhandled exception terminates the entire host process.
+    [void]StartSampling([int]$intervalSeconds) {
+        $this.SamplingIntervalSeconds = [Math]::Max(1, $intervalSeconds)
+        if ($this.Counters.Count -eq 0) {
+            $this.InitializeCounters()
         }
-        # Dispose performance counters to release underlying registry/event handles.
+        $this.IsSampling = $true
+        $this.SampleResources()
+    }
+
+    # Stops sampling but keeps the counters, so a later StartSampling does not rebuild them.
+    [void]StopSampling() {
+        $this.IsSampling = $false
+    }
+
+    # Releases the performance counters (registry/event handles). Call when monitoring is finished.
+    [void]Dispose() {
+        $this.IsSampling = $false
         foreach ($counter in $this.Counters) {
             if ($counter) { $counter.Dispose() }
         }
         $this.Counters = @()
+    }
+
+    hidden [void]SampleIfDue() {
+        if ($this.IsSampling -and ([datetime]::UtcNow - $this.LastSampleUtc).TotalSeconds -ge $this.SamplingIntervalSeconds) {
+            $this.SampleResources()
+        }
     }
 
     hidden [void]SampleResources() {
@@ -360,6 +390,7 @@ class ResourceMonitor {
             $sample.GCCollectionCount1 = [System.GC]::CollectionCount(1)
             $sample.GCCollectionCount2 = [System.GC]::CollectionCount(2)
 
+            $this.LastSampleUtc = $sample.Timestamp
             [System.Threading.Monitor]::Enter($this.SampleLock)
             try {
                 $this.Samples.Add($sample)
@@ -378,7 +409,12 @@ class ResourceMonitor {
         }
     }
 
-    [hashtable]GetResourceStats([int]$timeWindowSeconds = 300) {
+    [hashtable]GetResourceStats() {
+        return $this.GetResourceStats(300)
+    }
+
+    [hashtable]GetResourceStats([int]$timeWindowSeconds) {
+        $this.SampleIfDue()
         $cutoffTime = [datetime]::UtcNow.AddSeconds(-$timeWindowSeconds)
 
         [System.Threading.Monitor]::Enter($this.SampleLock)
@@ -399,17 +435,29 @@ class ResourceMonitor {
             }
         }
 
+        # Samples are hashtables. Measure-Object -Property cannot read hashtable keys on Windows PowerShell
+        # 5.1 (it writes an error per property -- terminating under $ErrorActionPreference = 'Stop'), so the
+        # values are pulled out first and measured as plain numbers.
+        $cpuValues = @($snapshot | ForEach-Object { [double]$_.CPUPercent })
+        $processMemoryValues = @($snapshot | ForEach-Object { [double]$_.ProcessMemoryMB })
+        $availableMemoryValues = @($snapshot | ForEach-Object { [double]$_.AvailableMemoryMB })
+
         return @{
             SamplesCount = $snapshot.Count
-            AverageCPUPercent = [Math]::Round(($snapshot | Measure-Object -Property CPUPercent -Average).Average, 2)
-            AverageMemoryUsageMB = [Math]::Round(($snapshot | Measure-Object -Property ProcessMemoryMB -Average).Average, 2)
-            PeakMemoryUsageMB = [Math]::Round(($snapshot | Measure-Object -Property ProcessMemoryMB -Maximum).Maximum, 2)
-            AverageAvailableMemoryMB = [Math]::Round(($snapshot | Measure-Object -Property AvailableMemoryMB -Average).Average, 2)
+            AverageCPUPercent = [Math]::Round(($cpuValues | Measure-Object -Average).Average, 2)
+            AverageMemoryUsageMB = [Math]::Round(($processMemoryValues | Measure-Object -Average).Average, 2)
+            PeakMemoryUsageMB = [Math]::Round(($processMemoryValues | Measure-Object -Maximum).Maximum, 2)
+            AverageAvailableMemoryMB = [Math]::Round(($availableMemoryValues | Measure-Object -Average).Average, 2)
             TimeWindowSeconds = $timeWindowSeconds
         }
     }
 
-    [hashtable[]]GetRawSamples([int]$limit = 100) {
+    [hashtable[]]GetRawSamples() {
+        return $this.GetRawSamples(100)
+    }
+
+    [hashtable[]]GetRawSamples([int]$limit) {
+        $this.SampleIfDue()
         [System.Threading.Monitor]::Enter($this.SampleLock)
         try {
             return @($this.Samples | Select-Object -Last $limit)
@@ -474,7 +522,7 @@ function Add-PerformanceMetric {
     $Script:PerformanceMonitor.Record($Operation, $DurationMs, $Success, $Tags)
 
     if (-not $Success -and (Get-Command -Name Add-ObservabilityMetric -ErrorAction SilentlyContinue)) {
-        Add-ObservabilityMetric -MetricName "OperationFailures" -Increment 1
+        Add-ObservabilityMetric -MetricName "OperationFailures" -Delta 1
     }
 }
 
@@ -550,6 +598,7 @@ function Stop-ResourceMonitoring {
 
     if ($Script:ResourceMonitor) {
         $Script:ResourceMonitor.StopSampling()
+        $Script:ResourceMonitor.Dispose()
     }
 }
 

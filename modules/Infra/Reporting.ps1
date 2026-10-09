@@ -224,6 +224,9 @@ function ConvertTo-SpdxSbom {
             name             = [string]$app.Name
             versionInfo      = [string]$version
             downloadLocation = 'NOASSERTION'
+            # SPDX 2.3 defaults filesAnalyzed to true, which would require a package verification
+            # code; an inventory of installed products never analyses files.
+            filesAnalyzed    = $false
             supplier         = if ($app.Publisher) { "Organization: $($app.Publisher)" } else { 'NOASSERTION' }
             licenseConcluded = 'NOASSERTION'
             licenseDeclared  = 'NOASSERTION'
@@ -328,7 +331,7 @@ function Export-Report {
             }
         }
 
-        Set-Content -Path $resolvedPath -Value $content -Encoding UTF8
+        Write-Utf8NoBomFile -Path $resolvedPath -Content ([string]$content)
         Write-LogMessage "Wrote $Kind report ($Format) to: $resolvedPath" -Level Success
         return $resolvedPath
     }

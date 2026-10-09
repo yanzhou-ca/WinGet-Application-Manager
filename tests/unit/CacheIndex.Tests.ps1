@@ -6,7 +6,7 @@ Describe 'Get-CacheIndex normalization (C1)' {
         }
     }
     BeforeEach { $script:tmp = Use-TempAppData }
-    AfterEach  { Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue }
+    AfterEach  { Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue; Restore-TempAppData }
 
     It 'creates the cache root without throwing on Windows PowerShell 5.1 (New-Item -LiteralPath regression)' {
         { Get-PackageCacheRoot } | Should -Not -Throw

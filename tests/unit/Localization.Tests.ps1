@@ -50,16 +50,30 @@ Describe 'Localization loads from Localization.json' {
         Get-LocalizedText -Key 'AppTitle' | Should -Be 'WinGet Application Manager'
     }
 
-    It 'still starts when the JSON resource is missing' {
-        $json = Join-Path (Get-AppModuleRoot) 'UI\Localization.json'
-        $backup = "$json.bak"
-        Move-Item -LiteralPath $json -Destination $backup -Force
+    It 'still starts when the JSON resource is missing (without touching the real, hash-protected file)' {
+        $Script:State.UICulture = 'en-US'
+        $missing = Join-Path ([System.IO.Path]::GetTempPath()) ('no-such-localization-' + [guid]::NewGuid().ToString('N') + '.json')
+        { Initialize-UIResources -LocalizationPath $missing } | Should -Not -Throw
+        Get-LocalizedText -Key 'AppTitle' | Should -Be 'WinGet Application Manager'
+        $Script:State.Localization.ContainsKey('de-DE') | Should -BeFalse   # only the built-in English table loaded
+    }
+
+    It 'picks the display language (UI culture), not the regional number/date format, when none is set' {
+        $originalCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        $originalUiCulture = [System.Threading.Thread]::CurrentThread.CurrentUICulture
         try {
-            $Script:State.UICulture = 'en-US'
-            { Initialize-UIResources } | Should -Not -Throw
-            Get-LocalizedText -Key 'AppTitle' | Should -Be 'WinGet Application Manager'
+            # A German-speaking user with English (US) regional formats: the UI must be German.
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('en-US')
+            [System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE')
+            $Script:State.UICulture = $null
+            Initialize-UIResources
+            $Script:State.UICulture | Should -Be 'de-DE'
         }
-        finally { Move-Item -LiteralPath $backup -Destination $json -Force }
+        finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $originalCulture
+            [System.Threading.Thread]::CurrentThread.CurrentUICulture = $originalUiCulture
+            $Script:State.UICulture = $null
+        }
     }
 
     It 'has no non-ASCII bytes left in Resources.ps1' {

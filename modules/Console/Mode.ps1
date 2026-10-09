@@ -905,18 +905,18 @@ if ($Plan.SelectionHints.Count -gt 0) {
 if ($Plan.UnresolvedPackageIds.Count -gt 0) {
     Write-Information "`nUnresolved Package IDs:" -InformationAction Continue
     $Plan.UnresolvedPackageIds | Select-Object -First 10 | ForEach-Object {
-        Write-Information "  - $_"
+        Write-Information "  - $_" -InformationAction Continue
     }
 }
 
 if ($Plan.Preflight.WarningCount -gt 0) {
     Write-Information "`nPreflight Warnings:" -InformationAction Continue
-    $Plan.Preflight.Warnings | ForEach-Object { Write-Information "  - $_" }
+    $Plan.Preflight.Warnings | ForEach-Object { Write-Information "  - $_" -InformationAction Continue }
 }
 
 if ($Plan.Preflight.ErrorCount -gt 0) {
     Write-Information "`nPreflight Errors:" -InformationAction Continue
-    $Plan.Preflight.Errors | ForEach-Object { Write-Information "  - $_" }
+    $Plan.Preflight.Errors | ForEach-Object { Write-Information "  - $_" -InformationAction Continue }
 }
 
 $previewItems = @($Plan.Items | Select-Object -First 15)
@@ -926,10 +926,10 @@ if ($previewItems.Count -gt 0) {
     foreach ($item in $previewItems) {
         $statusText = "SKIP"
         if ($item.Eligible) { $statusText = "ELIGIBLE" }
-        Write-Information ("  [{0}] {1} ({2}) - {3}" -f $statusText, $item.Name, $item.PackageId, $item.Reason)
+        Write-Information ("  [{0}] {1} ({2}) - {3}" -f $statusText, $item.Name, $item.PackageId, $item.Reason) -InformationAction Continue
     }
     if ($Plan.Items.Count -gt $previewItems.Count) {
-        Write-Information "  ... and $($Plan.Items.Count - $previewItems.Count) more"
+        Write-Information "  ... and $($Plan.Items.Count - $previewItems.Count) more" -InformationAction Continue
     }
 }
 
@@ -1927,7 +1927,15 @@ function Invoke-ConsoleSbomTool {
     [OutputType([System.Boolean])]
     param()
 
-    $apps = @(Get-InstalledApplication)
+    # Get-InstalledApplication returns $null when discovery FAILED (an empty array means an empty
+    # machine). Wrapping it in @() hides that: @($null).Count is 1, so a failed discovery used to
+    # produce an SBOM with one phantom package and report success.
+    $discovered = Get-InstalledApplication
+    if ($null -eq $discovered) {
+        Write-LogMessage "Could not read the installed applications from winget; no SBOM was written." -Level Error
+        return $false
+    }
+    $apps = @($discovered)
     $sbomPath = Resolve-ConsoleArtifactPath -RequestedPath $ConsoleReportPath -ArtifactName "winget-sbom" -Extension (Get-ReportFileExtension -Format $ConsoleSbomFormat)
     $resultPath = Export-Report -Data $apps -Kind Inventory -Format $ConsoleSbomFormat -Path $sbomPath
     if (-not $resultPath) {

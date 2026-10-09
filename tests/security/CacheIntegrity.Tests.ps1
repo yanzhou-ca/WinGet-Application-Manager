@@ -6,7 +6,7 @@ Describe 'Get-CachedInstallerPath integrity (C2/M4)' {
         }
     }
     BeforeEach { $script:tmp = Use-TempAppData }
-    AfterEach  { Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue }
+    AfterEach  { Remove-Item -Recurse -Force $script:tmp -ErrorAction SilentlyContinue; Restore-TempAppData }
 
     It 'fails closed when a version entry has no recorded hash (M4)' {
         $probe = Join-Path $script:tmp 'probe.bin'; Set-Content -LiteralPath $probe -Value 'y' -NoNewline

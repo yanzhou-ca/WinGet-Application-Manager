@@ -688,6 +688,10 @@ function Open-MyApplicationsListFromFile {
                     }
                 }
 
+                if ($jsonApp.PSObject.Properties['Source'] -and -not [string]::IsNullOrWhiteSpace([string]$jsonApp.Source)) {
+                    $app.Source = ([string]$jsonApp.Source).Trim()
+                }
+
                 if ($installedApp) {
                     $app.IsInstalled = $installedApp.IsInstalled
                     $app.HasUpdate = $installedApp.HasUpdate
@@ -847,6 +851,11 @@ function Save-MyApplicationsList {
                     if (-not [string]::IsNullOrWhiteSpace($app.DesiredVersion)) {
                         $record.DesiredVersion = $app.DesiredVersion.Trim()
                     }
+                    # Without the source a reopened list cannot be policy-checked or installed from
+                    # the console (Test-DeploymentPreflight needs it), so persist it.
+                    if (-not [string]::IsNullOrWhiteSpace($app.Source)) {
+                        $record.Source = $app.Source.Trim()
+                    }
                     $record
                 }
             )
@@ -854,8 +863,8 @@ function Save-MyApplicationsList {
 
         $jsonContent = $exportData | ConvertTo-Json -Depth 5
         $tempFile = "$FilePath.tmp"
-        $jsonContent | Set-Content -Path $tempFile -Encoding UTF8
-        if (Test-Path $FilePath) { Copy-Item $FilePath "$FilePath.bak" -Force -ErrorAction SilentlyContinue }
+        Write-Utf8NoBomFile -Path $tempFile -Content $jsonContent
+        if (Test-Path -LiteralPath $FilePath) { Copy-Item -LiteralPath $FilePath -Destination "$FilePath.bak" -Force -ErrorAction SilentlyContinue }
         Move-Item $tempFile $FilePath -Force
 
         $doc.FilePath = $FilePath
@@ -1027,7 +1036,7 @@ function New-DeploymentScriptContent {
 # Use JSON serialization instead of string concatenation to prevent injection
 $appEntries = foreach ($app in $Applications) {
     $packageId = [string]$app.PackageId
-    if ([string]::IsNullOrWhiteSpace($packageId) -or $packageId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') {
+    if (-not (Test-WinGetPackageIdFormat -PackageId $packageId)) {
         throw "Invalid WinGet PackageId in deployment script export: $packageId"
     }
 
@@ -1147,6 +1156,20 @@ function Wait-ForWinGet {
     return `$false
 }
 
+# Builds a Windows command line from separate arguments (quotes only what needs quoting).
+function ConvertTo-ArgumentString {
+    param([string[]]`$Arguments)
+    `$parts = foreach (`$argument in `$Arguments) {
+        if (`$argument -match '[\s"]') {
+            '"' + ((`$argument -replace '(\\*)"', '`$1`$1\"') -replace '(\\+)`$', '`$1`$1') + '"'
+        }
+        else {
+            `$argument
+        }
+    }
+    return (`$parts -join ' ')
+}
+
 # Elevation Check
 function Test-Elevation {
     `$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -1195,15 +1218,15 @@ foreach (`$app in `$ApplicationsToInstall) {
     Write-DeployLog "----------------------------------------------------------------"
     Write-DeployLog "[`$index/`$total] Installing: `$(`$app.Name) (`$(`$app.PackageId))"
 
-    `$args = @('install', '--id', `$app.PackageId, '--exact', '--silent',
+    `$wingetArgs = @('install', '--id', `$app.PackageId, '--exact', '--silent',
               '--accept-source-agreements', '--accept-package-agreements')
 
     if (`$app.Version) {
-        `$args += @('--version', `$app.Version)
+        `$wingetArgs += @('--version', `$app.Version)
     }
 
     if (`$app.Source) {
-        `$args += @('--source', `$app.Source)
+        `$wingetArgs += @('--source', `$app.Source)
     }
 
     try {
@@ -1211,9 +1234,9 @@ foreach (`$app in `$ApplicationsToInstall) {
         `$psi.FileName = 'winget.exe'
         `$psi.UseShellExecute = `$false
         `$psi.CreateNoWindow = `$true
-        foreach (`$argument in `$args) {
-            [void]`$psi.ArgumentList.Add([string]`$argument)
-        }
+        # ProcessStartInfo.ArgumentList is .NET Core only (PowerShell 7); on Windows PowerShell 5.1
+        # it is `$null, so the command line is built as a single quoted string that works on both.
+        `$psi.Arguments = ConvertTo-ArgumentString -Arguments `$wingetArgs
 
         `$process = [System.Diagnostics.Process]::Start(`$psi)
         if (-not `$process) {
@@ -1236,10 +1259,17 @@ foreach (`$app in `$ApplicationsToInstall) {
                     Write-DeployLog "  `$(`$app.Name) installed successfully." -Level SUCCESS
                     `$results.Success++
                 }
-                {`$_ -eq -1978335189 -or `$_ -eq 0x8A150019} {
-                    # APPINSTALLER_CLI_ERROR_PACKAGE_ALREADY_INSTALLED
-                    Write-DeployLog "  `$(`$app.Name) is already installed. Skipping." -Level WARN
+                {`$_ -in @(-1978335135, -1978334963, -1978335189)} {
+                    # 0x8A150061 PACKAGE_ALREADY_INSTALLED, 0x8A15010D INSTALL_ALREADY_INSTALLED,
+                    # 0x8A15002B UPDATE_NOT_APPLICABLE (installed and no newer version): nothing to do.
+                    Write-DeployLog "  `$(`$app.Name) is already installed (or up to date). Skipping." -Level WARN
                     `$results.Skipped++
+                }
+                {`$_ -eq -1978335207} {
+                    # 0x8A150019 COMMAND_REQUIRES_ADMIN: this is a failure, not an installed package.
+                    Write-DeployLog "  `$(`$app.Name) needs Administrator privileges. Re-run this script elevated." -Level ERROR
+                    `$results.Failed++
+                    `$failedApps += `$app
                 }
                 default {
                     Write-DeployLog "  `$(`$app.Name) failed with exit code: `$(`$process.ExitCode)" -Level ERROR
@@ -1324,8 +1354,8 @@ $commands = foreach ($app in $Applications) {
     }
 
     # Validate PackageId contains only safe characters
-    $safePackageId = $app.PackageId -replace '[^a-zA-Z0-9._\-]', ''
-    if ($safePackageId -ne $app.PackageId) {
+    $safePackageId = [string]$app.PackageId
+    if (-not (Test-WinGetPackageIdFormat -PackageId $safePackageId)) {
         throw "Invalid characters in PackageId: $($app.PackageId)"
     }
 
@@ -1340,9 +1370,12 @@ $commands = foreach ($app in $Applications) {
     ($parts.ToArray() -join ' ')
 }
 
+# PowerShell: ';' runs every command whatever the previous one returned. Batch: '&&' would stop at
+# the first non-zero exit (and an already up-to-date app exits non-zero), so each command gets its own
+# CRLF-terminated line instead of one chain (which could also exceed cmd.exe's line-length limit).
 $separator = switch ($Format) {
     'PowerShell' { '  ; ' }
-    'Batch'      { '  && ' }
+    'Batch'      { "`r`n" }
 }
 
 return ($commands -join $separator)
@@ -1366,7 +1399,7 @@ function Write-TextFileNoBom {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Content
     )
-    [System.IO.File]::WriteAllText($Path, $Content, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Utf8NoBomFile -Path $Path -Content $Content
 }
 
 <#
@@ -1411,7 +1444,7 @@ function New-DeploymentBatchContent {
     $appBlocks = [System.Collections.Generic.List[string]]::new()
     foreach ($app in $Applications) {
         $packageId = [string]$app.PackageId
-        if ([string]::IsNullOrWhiteSpace($packageId) -or $packageId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]+$') {
+        if (-not (Test-WinGetPackageIdFormat -PackageId $packageId)) {
             throw "Invalid WinGet PackageId in batch deployment export: $packageId"
         }
         $safeName = & $sanitize ([string]$app.Name)
@@ -1496,8 +1529,12 @@ endlocal & exit /b 0
 
 :handle_result
 if "%~3"=="0" ( set /a _success+=1 & call :log "  OK: %~1" & goto :eof )
-if "%~3"=="-1978335189" ( set /a _skipped+=1 & call :log "  Already installed, skipped: %~1" & goto :eof )
-if "%~3"=="-1978335207" ( set /a _skipped+=1 & call :log "  Already installed, skipped: %~1" & goto :eof )
+REM 0x8A15002B UPDATE_NOT_APPLICABLE, 0x8A150061 PACKAGE_ALREADY_INSTALLED, 0x8A15010D INSTALL_ALREADY_INSTALLED
+if "%~3"=="-1978335189" ( set /a _skipped+=1 & call :log "  Already installed or up to date, skipped: %~1" & goto :eof )
+if "%~3"=="-1978335135" ( set /a _skipped+=1 & call :log "  Already installed, skipped: %~1" & goto :eof )
+if "%~3"=="-1978334963" ( set /a _skipped+=1 & call :log "  Already installed, skipped: %~1" & goto :eof )
+REM 0x8A150019 COMMAND_REQUIRES_ADMIN is a failure, not an installed package.
+if "%~3"=="-1978335207" call :log "  Administrator rights are required for: %~1. Re-run this file elevated."
 set /a _failed+=1
 set "_failedlist=!_failedlist! %~2"
 call :log "  FAILED (exit %~3): %~1"
@@ -1536,7 +1573,9 @@ function Show-SelectiveInstalledAppsExportDialog {
         [System.Windows.Window]$OwnerWindow
     )
 
-    $installedApps = @(Get-InstalledApplication)   # @() coerces a $null failure signal to empty
+    # $null means discovery failed; @($null) would be a one-element array holding nothing.
+    $discoveredApps = Get-InstalledApplication
+    $installedApps = if ($null -eq $discoveredApps) { @() } else { @($discoveredApps) }
     if ($installedApps.Count -eq 0) {
         [System.Windows.MessageBox]::Show(
             "No installed applications found. Run a database refresh first.",

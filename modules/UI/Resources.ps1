@@ -34,10 +34,13 @@ function ConvertTo-LocalizationHashtable {
 .DESCRIPTION
     Sets up the localization dictionary with all UI strings for the current
     culture and stores them in the script state for later retrieval.
+.PARAMETER LocalizationPath
+    Optional alternative location of Localization.json (default: next to this file). Lets tests
+    exercise the "resource missing" path without moving the real, integrity-protected file.
 #>
 function Initialize-UIResources {
     [CmdletBinding()]
-    param()
+    param([string]$LocalizationPath)
 
     # Translation tables live in Localization.json so that every .ps1 in this repo stays
     # pure ASCII. Windows PowerShell 5.1 decodes BOM-less source as ANSI, which corrupts
@@ -75,7 +78,7 @@ function Initialize-UIResources {
         }
     }
 
-    $localizationPath = Join-Path $PSScriptRoot 'Localization.json'
+    $localizationPath = if ([string]::IsNullOrWhiteSpace($LocalizationPath)) { Join-Path $PSScriptRoot 'Localization.json' } else { $LocalizationPath }
     if (Test-Path -LiteralPath $localizationPath) {
         try {
             $localizationRaw = [System.IO.File]::ReadAllText($localizationPath, [System.Text.Encoding]::UTF8)
@@ -96,7 +99,9 @@ function Initialize-UIResources {
 
     # Fix for "ContainsKey(null)" startup crash
     if ([string]::IsNullOrWhiteSpace($currentCulture)) {
-        try { $currentCulture = (Get-Culture).Name } catch { $currentCulture = "en-US" }
+        # The display language is the UI culture; Get-Culture is only the regional number/date format.
+        try { $currentCulture = [System.Globalization.CultureInfo]::CurrentUICulture.Name } catch { $currentCulture = "en-US" }
+        if ([string]::IsNullOrWhiteSpace($currentCulture)) { $currentCulture = "en-US" }
         $Script:State.UICulture = $currentCulture
     }
 

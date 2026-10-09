@@ -152,7 +152,7 @@ function Get-AvailableUpdates {
         $query = Invoke-WinGetQuery -BaseArgs @('list', '--upgrade-available') -CommandName 'list' -TimeoutKey 'WinGetList' -RetryCount 2
 
         if (-not $query.Success) {
-            if ($query.ErrorMessage -match "No applicable update found|No installed package found matching input criteria") {
+            if ($query.NoResults) {
                 Write-LogMessage "No application updates available." -Level Info
                 return @{}
             }
@@ -246,11 +246,11 @@ function Search-WinGetApplications {
         $query = Invoke-WinGetQuery -BaseArgs $searchArgs -CommandName 'search' -TimeoutKey 'WinGetSearch' -RetryCount 1
 
         if (-not $query.Success) {
-            if ($query.ErrorMessage -match "No package found matching input criteria") {
+            if ($query.NoResults) {
                 Write-LogMessage "No applications found matching '$SearchTerm'." -Level Info
                 return @()
             }
-            Write-LogMessage "Search failed." -Level Error
+            Write-LogMessage "Search failed: $($query.ErrorMessage)" -Level Error
             return @()
         }
 
@@ -390,7 +390,12 @@ function Get-ApplicationOperationArguments {
 
     if ($OperationType -eq 'Install') {
         $versionToUse = $null
-        if (Get-Command -Name Get-PinnedVersion -ErrorAction SilentlyContinue) {
+        # A bulk-operation runspace has its own, empty pin registry, so the main runspace sends each
+        # app's pinned version along as PinnedVersion; in-process callers consult the registry directly.
+        if ($Application.PSObject.Properties['PinnedVersion'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.PinnedVersion)) {
+            $versionToUse = ([string]$Application.PinnedVersion).Trim()
+        }
+        elseif (Get-Command -Name Get-PinnedVersion -ErrorAction SilentlyContinue) {
             $versionToUse = Get-PinnedVersion -PackageId $Application.PackageId
         }
         if ([string]::IsNullOrWhiteSpace($versionToUse) -and -not [string]::IsNullOrWhiteSpace($Application.DesiredVersion)) {
@@ -724,7 +729,7 @@ function Get-WinGetSources {
 
         if (-not $query.Success) {
             $errMsg = "Failed to list sources: $($query.ErrorMessage)"
-            Write-LogMessage -Message $errMsg -Level Error -StatusMessage "Warning: Could not load WinGet sources."
+            Write-LogMessage -Message $errMsg -Level Error
             return @()
         }
 
@@ -934,7 +939,7 @@ function Save-ApplicationInstaller {
         Write-LogMessage "Downloading installer for $($Application.Name)..." -Level Info
 
         $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs.ToArray() -CommandName 'download'
-        $downloadTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 300
+        $downloadTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetDownload' -FallbackSeconds 900
         $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $downloadTimeout -RetryCount 1 -RetryDelaySeconds 2
 
         if ($result.Success) {
@@ -1048,7 +1053,7 @@ function Get-WinGetImportPackageCount {
     param([Parameter(Mandatory)][string]$FilePath)
 
     try {
-        $content = Get-Content -LiteralPath $FilePath -Raw -ErrorAction Stop
+        $content = Get-Content -LiteralPath $FilePath -Raw -Encoding UTF8 -ErrorAction Stop
         if ([string]::IsNullOrWhiteSpace($content)) {
             return 0
         }
@@ -1111,7 +1116,7 @@ function Import-WinGetPackages {
 
         Write-LogMessage "Importing packages from '$FilePath'..." -Level Info
         $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'import'
-        $importTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 600
+        $importTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetImport' -FallbackSeconds 3600
         $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $importTimeout -RetryCount 1 -RetryDelaySeconds 5
 
         if ($result.Success) {
@@ -1280,7 +1285,7 @@ function Get-WinGetFeatures {
         $query = Invoke-WinGetQuery -BaseArgs $wingetArgs -CommandName 'features' -TimeoutKey 'WinGetList' -RetryCount 1
 
         if (-not $query.Success) {
-            Write-LogMessage "Failed to get features: $($query.ErrorMessage)" -Level Error -StatusMessage "Warning: Could not load WinGet features."
+            Write-LogMessage "Failed to get features: $($query.ErrorMessage)" -Level Error
             return @()
         }
 
@@ -1904,9 +1909,63 @@ function Export-WinGetDscV3Resource {
 
 <#
 .SYNOPSIS
+    Gets the folder winget downloads installers into before running them.
+.DESCRIPTION
+    This is %TEMP%\WinGet. It is deliberately NOT %LOCALAPPDATA%\Microsoft\WinGet\Packages: that
+    folder holds the installed payload of portable packages (the installed applications
+    themselves), so treating it as a "cache" and deleting it uninstalls software.
+#>
+function Get-WinGetInstallerCacheRoot {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param()
+
+    $temp = [System.IO.Path]::GetTempPath().TrimEnd([char]'\', [char]'/')
+    return (Join-Path $temp 'WinGet')
+}
+
+<#
+.SYNOPSIS
+    Removes the children of a directory without ever following links.
+.DESCRIPTION
+    Junctions and symbolic links are removed as links (their targets are left alone), which
+    Remove-Item -Recurse does not guarantee on Windows PowerShell 5.1. Read-only files are
+    cleared first. Returns the number of entries that could not be removed.
+#>
+function Remove-DirectoryContentsSafely {
+    [CmdletBinding()]
+    [OutputType([System.Int32])]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $failed = 0
+    $directory = New-Object System.IO.DirectoryInfo($Path)
+    foreach ($child in @($directory.EnumerateFileSystemInfos())) {
+        $isLink = (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+        try {
+            if ($child -is [System.IO.DirectoryInfo]) {
+                if (-not $isLink) {
+                    $failed += (Remove-DirectoryContentsSafely -Path $child.FullName)
+                }
+                $child.Delete()
+            }
+            else {
+                if ($child.IsReadOnly) { $child.IsReadOnly = $false }
+                $child.Delete()
+            }
+        }
+        catch {
+            $failed++
+            Write-Debug "Could not remove '$($child.FullName)': $($_.Exception.Message)"
+        }
+    }
+    return $failed
+}
+
+<#
+.SYNOPSIS
     Gets a list of cached application installers.
 .DESCRIPTION
-    Returns information about all installers stored in the WinGet package cache,
+    Returns information about all installers winget has downloaded (%TEMP%\WinGet),
     including file names, paths, sizes, and modification dates.
 #>
 function Get-CachedInstallers {
@@ -1915,9 +1974,9 @@ function Get-CachedInstallers {
     param()
 
     try {
-        $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+        $cacheDir = Get-WinGetInstallerCacheRoot
 
-        if (-not (Test-Path $cacheDir)) {
+        if (-not (Test-Path -LiteralPath $cacheDir)) {
             return @()
         }
 
@@ -1947,21 +2006,24 @@ function Get-CachedInstallers {
 .SYNOPSIS
     Clears the WinGet installer cache.
 .DESCRIPTION
-    Removes all cached installer files from the WinGet package directory.
-    Prompts for confirmation unless the Force switch is used.
+    Removes the installers winget downloaded into %TEMP%\WinGet. Installed packages
+    (%LOCALAPPDATA%\Microsoft\WinGet\Packages) are never touched. Prompts for confirmation
+    unless the Force switch is used. Returns $false, and says so, when anything could not be
+    removed (for example an installer that is still running).
 .PARAMETER Force
     Switch to skip confirmation prompt.
 #>
 function Clear-InstallerCache {
     [CmdletBinding()]
+    [OutputType([System.Boolean])]
     param(
         [switch]$Force
     )
 
     try {
-        $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+        $cacheDir = Get-WinGetInstallerCacheRoot
 
-        if (-not (Test-Path $cacheDir)) {
+        if (-not (Test-Path -LiteralPath $cacheDir)) {
             Write-LogMessage "Cache directory does not exist" -Level Info
             return $true
         }
@@ -1972,8 +2034,15 @@ function Clear-InstallerCache {
             $cacheDir = [System.IO.Path]::GetFullPath($cacheDir)
         }
 
+        # Defence in depth: this function recursively deletes, so it only ever runs on a folder
+        # that is literally named "WinGet" and is not itself a link.
+        $cacheInfo = New-Object System.IO.DirectoryInfo($cacheDir)
+        if ($cacheInfo.Name -ne 'WinGet' -or ($cacheInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to clear '$cacheDir': it is not the winget installer download folder."
+        }
+
         if (-not $Force) {
-            $confirmation = Read-Host "Are you sure you want to clear the installer cache? This will delete $($cacheDir) (Y/N)"
+            $confirmation = Read-Host "Are you sure you want to clear the installer cache? This will delete the downloaded installers in $($cacheDir) (Y/N)"
             if ($confirmation -ne 'Y') {
                 Write-LogMessage "Cache clear cancelled" -Level Info
                 return $false
@@ -1981,8 +2050,11 @@ function Clear-InstallerCache {
         }
 
         Write-LogMessage "Clearing installer cache..." -Level Info
-        Get-ChildItem -LiteralPath $cacheDir -Force -ErrorAction SilentlyContinue |
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+        $failedCount = Remove-DirectoryContentsSafely -Path $cacheDir
+        if ($failedCount -gt 0) {
+            Write-LogMessage "Installer cache only partly cleared: $failedCount item(s) could not be removed (they may be in use)." -Level Warning
+            return $false
+        }
         Write-LogMessage "Cache cleared successfully" -Level Success
         return $true
 
@@ -2001,18 +2073,18 @@ function Clear-InstallerCache {
 #>
 function Get-CacheSize {
     [CmdletBinding()]
-    [OutputType([System.Int32])]
+    [OutputType([System.Double])]
     param()
 
     try {
-        $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+        $cacheDir = Get-WinGetInstallerCacheRoot
 
-        if (-not (Test-Path $cacheDir)) {
+        if (-not (Test-Path -LiteralPath $cacheDir)) {
             return 0
         }
 
         $size = (Get-ChildItem -LiteralPath $cacheDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-        return [Math]::Round($size / 1MB, 2)
+        return [Math]::Round(([double]$size) / 1MB, 2)
 
     }
     catch {

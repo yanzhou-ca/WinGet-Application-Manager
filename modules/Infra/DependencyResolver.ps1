@@ -1,3 +1,20 @@
+<#
+.SYNOPSIS
+    Extracts the winget package ids a package depends on from `winget show` output.
+.DESCRIPTION
+    Real output nests the ids two levels down and annotates them with a version constraint:
+
+        Installer:
+          Dependencies:
+            - Package Dependencies:
+                Microsoft.UI.Xaml.2.8 [>= 8.2306.22001.0]
+
+    Only the "Package Dependencies" section holds winget packages (Windows Features, Windows
+    Libraries and External Dependencies are not installable through winget), the "[>= ...]"
+    constraint is not part of the id, and the block ends at the next key that is indented no
+    deeper than the "Dependencies:" heading. The older flat/inline forms are still understood.
+    Anything that is not shaped like a package id is dropped.
+#>
 function ConvertFrom-WinGetDependencyOutput {
     [CmdletBinding()]
     param([AllowEmptyString()][string]$Output)
@@ -16,23 +33,28 @@ function ConvertFrom-WinGetDependencyOutput {
         }
 
         foreach ($part in $cleanValue -split '[,;]') {
-            $dependency = $part.Trim()
-            if (-not [string]::IsNullOrWhiteSpace($dependency) -and -not $dependencies.Contains($dependency)) {
+            # "Foo.Bar [>= 1.2.3]" -> "Foo.Bar"
+            $dependency = ($part -replace '\s*\[.*$', '').Trim()
+            if ((Test-WinGetPackageIdFormat -PackageId $dependency) -and -not $dependencies.Contains($dependency)) {
                 $dependencies.Add($dependency)
             }
         }
     }
 
     $inDependencyBlock = $false
+    $blockIndent = 0
+    $section = $null      # $null until a "- Xxx:" sub-heading is seen (legacy flat lists have none)
     foreach ($line in ($Output -split "`r?`n")) {
         $trimmed = $line.Trim()
-        if ($trimmed -match '^Dependencies:\s*(.*)$') {
-            $inDependencyBlock = $true
-            Add-DependencyValue -Value $matches[1]
-            continue
-        }
+        $indent = $line.Length - $line.TrimStart().Length
 
         if (-not $inDependencyBlock) {
+            if ($trimmed -match '^Dependencies:\s*(.*)$') {
+                $inDependencyBlock = $true
+                $blockIndent = $indent
+                $section = $null
+                Add-DependencyValue -Value $matches[1]
+            }
             continue
         }
 
@@ -40,8 +62,19 @@ function ConvertFrom-WinGetDependencyOutput {
             continue
         }
 
-        if ($line -match '^\S[^:]{0,80}:\s*') {
+        # A sibling (or shallower) key such as "Installer Url:" ends the block.
+        if ($indent -le $blockIndent) {
             break
+        }
+
+        $headingText = $trimmed -replace '^[\-\*]\s*', ''
+        if ($headingText -match '^(?<name>[A-Za-z][A-Za-z ]{0,40}):\s*$') {
+            $section = $Matches['name']
+            continue
+        }
+
+        if ($null -ne $section -and $section -notmatch '^(?i:Package Dependencies)$') {
+            continue
         }
 
         Add-DependencyValue -Value $trimmed
@@ -417,8 +450,12 @@ function Get-ParallelBatches {
 
         foreach ($k in $satisfiedThisPass) { [void]$remainingKeys.Remove($k) }
 
-        if ($currentBatch.Count -eq 0 -and $remainingKeys.Count -gt 0) {
-            $firstKey = $remainingKeys.Keys | Select-Object -First 1
+        # Only a pass that satisfied NOTHING is a real deadlock (a dependency cycle). A pass that
+        # satisfied only unselected dependency nodes (which we do not install) made progress and
+        # must not trigger the fallback: force-adding an arbitrary key there scheduled a dependent
+        # (X) before its own dependency (Y) whenever the chain X -> Y -> Z ended in an unselected Z.
+        if ($satisfiedThisPass.Count -eq 0 -and $remainingKeys.Count -gt 0) {
+            $firstKey = @($remainingKeys.Keys | Sort-Object) | Select-Object -First 1
             if ($appMap.ContainsKey($firstKey)) {
                 [void]$currentBatch.Add($appMap[$firstKey])
             }

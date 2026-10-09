@@ -203,8 +203,13 @@ class IncrementalStateManager {
         return $localState
     }
 
+    # PowerShell classes ignore default parameter values, so each optional argument is an overload.
+    [void]StartAutoSave() {
+        $this.StartAutoSave(300)
+    }
+
     # Auto-save changes periodically
-    [void]StartAutoSave([int]$intervalSeconds = 300) {
+    [void]StartAutoSave([int]$intervalSeconds) {
         $this.StopAutoSave()
 
         $timer = New-Object System.Timers.Timer
@@ -256,8 +261,12 @@ class IncrementalStateManager {
         }
     }
 
+    [void]Cleanup() {
+        $this.Cleanup(7)
+    }
+
     # Cleanup old state files
-    [void]Cleanup([int]$maxAgeDays = 7) {
+    [void]Cleanup([int]$maxAgeDays) {
         $cutoffTime = [datetime]::UtcNow.AddDays(-$maxAgeDays)
         $baseDir = Split-Path $this.BaseSnapshotPath -Parent
 

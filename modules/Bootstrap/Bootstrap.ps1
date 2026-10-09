@@ -30,6 +30,11 @@ try {
         Initialize-Observability
     }
 
+    # Optional deployment policy (WINGETAPP_DEPLOYMENT_POLICY=<path to policy.json>); fails closed if it cannot be loaded.
+    if (Get-Command -Name Initialize-DeploymentPolicyFromEnvironment -ErrorAction SilentlyContinue) {
+        Initialize-DeploymentPolicyFromEnvironment
+    }
+
     if (Get-Command -Name Initialize-UIResources -ErrorAction SilentlyContinue) {
         Initialize-UIResources
     }

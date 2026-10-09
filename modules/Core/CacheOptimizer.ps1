@@ -117,8 +117,13 @@ class CacheManager {
         }
     }
 
-    # Set cached value
-    [void]Set([string]$key, [object]$value, [int]$ttlSeconds = -1) {
+    # PowerShell classes ignore default parameter values, so each optional argument is an overload.
+    [void]Set([string]$key, [object]$value) {
+        $this.Set($key, $value, -1)
+    }
+
+    # Set cached value (a non-positive ttl means DefaultTTLSeconds)
+    [void]Set([string]$key, [object]$value, [int]$ttlSeconds) {
         if ($ttlSeconds -le 0) {
             $ttlSeconds = $this.DefaultTTLSeconds
         }
@@ -206,9 +211,10 @@ class CacheManager {
             if ($x.IsExpired() -and -not $y.IsExpired()) { return -1 }
             if ($y.IsExpired() -and -not $x.IsExpired()) { return 1 }
 
-            # Then by access frequency and recency
-            $xScore = $x.AccessCount * 0.3 + ([datetime]::UtcNow - $x.LastAccessTime).TotalSeconds * 0.7
-            $yScore = $y.AccessCount * 0.3 + ([datetime]::UtcNow - $y.LastAccessTime).TotalSeconds * 0.7
+            # Then by how evictable they are: long idle raises the score, heavy use lowers it. (Both
+            # terms used to be ADDED, so the most-used entry scored highest and was evicted first.)
+            $xScore = ([datetime]::UtcNow - $x.LastAccessTime).TotalSeconds * 0.7 - $x.AccessCount * 0.3
+            $yScore = ([datetime]::UtcNow - $y.LastAccessTime).TotalSeconds * 0.7 - $y.AccessCount * 0.3
 
             return $yScore.CompareTo($xScore)
         }
@@ -280,8 +286,12 @@ class CacheManager {
         }
     }
 
+    [void]Preload([hashtable]$data) {
+        $this.Preload($data, 300)
+    }
+
     # Preload cache with warm data
-    [void]Preload([hashtable]$data, [int]$ttlSeconds = 300) {
+    [void]Preload([hashtable]$data, [int]$ttlSeconds) {
         $this.CacheLock.EnterWriteLock()
         try {
             foreach ($key in $data.Keys) {
@@ -299,7 +309,11 @@ class CacheFactory {
     static [System.Collections.Generic.Dictionary[string, CacheManager]]$Instances = [System.Collections.Generic.Dictionary[string, CacheManager]]::new()
     static [System.Threading.ReaderWriterLockSlim]$FactoryLock = [System.Threading.ReaderWriterLockSlim]::new()
 
-    static [CacheManager]GetCache([string]$name = "Default") {
+    static [CacheManager]GetCache() {
+        return [CacheFactory]::GetCache("Default")
+    }
+
+    static [CacheManager]GetCache([string]$name) {
         [CacheFactory]::FactoryLock.EnterReadLock()
         try {
             if ([CacheFactory]::Instances.ContainsKey($name)) {

@@ -18,6 +18,23 @@ function Clear-ApplicationRefreshCache {
 
 <#
 .SYNOPSIS
+    How long a background refresh may run before it is considered hung.
+.DESCRIPTION
+    The refresh job runs two winget list queries (installed apps and upgrade candidates), each allowed
+    the configured WinGetList timeout. A fixed 120 s limit aborted every slow-but-healthy refresh and
+    orphaned its winget.exe, so the limit follows the configured timeout: two queries plus a minute.
+#>
+function Get-RefreshWatchdogSeconds {
+    [CmdletBinding()]
+    [OutputType([System.Int32])]
+    param()
+
+    $listTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetList' -FallbackSeconds 360
+    return [int][Math]::Max(120, (2 * $listTimeout) + 60)
+}
+
+<#
+.SYNOPSIS
     Creates an asynchronous snapshot of all current application states.
 .DESCRIPTION
     Captures the current state of all applications in the AllApplications hashtable
@@ -335,18 +352,19 @@ function Start-ApplicationDatabaseBackgroundRefresh {
             ShowProgressIndicator = [bool]$ShowProgressIndicator
             ResetUIOnComplete     = [bool]$ResetUIOnComplete
             StartedAtUtc          = [datetime]::UtcNow
+            WatchdogSeconds       = (Get-RefreshWatchdogSeconds)
         }
 
         $refreshTimer.Add_Tick({
             $refreshContext = $this.Tag
             $bgJob = $refreshContext.Job
             try {
-            # Watchdog: if the background job has not completed within 120 s the winget
-            # call is hanging (no response, blocked network, source outage). Without this
-            # the flag never resets and every later refresh hits the "already in progress"
-            # guard until the process restarts. Force the reset so the UI stays usable.
+            # Watchdog: if the background job outlives its configured limit (see
+            # Get-RefreshWatchdogSeconds) the winget call is hanging (no response, blocked network,
+            # source outage). Without this the flag never resets and every later refresh hits the
+            # "already in progress" guard until the process restarts. Force the reset so the UI stays usable.
             $elapsedSeconds = ([datetime]::UtcNow - $refreshContext.StartedAtUtc).TotalSeconds
-            if ($elapsedSeconds -gt 120 -and $bgJob.State -notin @('Completed', 'Failed')) {
+            if ($elapsedSeconds -gt $refreshContext.WatchdogSeconds -and $bgJob.State -notin @('Completed', 'Failed')) {
                 $this.Stop()
                 try { Stop-Job -Job $bgJob -ErrorAction SilentlyContinue } catch {}
                 $Script:State.RefreshInProgress = $false
@@ -388,7 +406,9 @@ function Start-ApplicationDatabaseBackgroundRefresh {
 
                             if ($rawResult.PSObject.Properties['Success'] -and -not $rawResult.Success) {
                                 Write-LogMessage "Background job failed: $($rawResult.Error)" -Level Error
-                                Write-LogMessage "Stack trace: $($rawResult.StackTrace)" -Level Debug
+                                # Write-LogMessage has no Debug level (the call used to throw here, before
+                                # the "Refresh Failed" dialog could be shown).
+                                Write-Debug "Stack trace: $($rawResult.StackTrace)"
                                 [System.Windows.MessageBox]::Show(
                                     "Failed to refresh application database.`n`nError: $($rawResult.Error)`n`nPlease try again or check the log for details.",
                                     "Refresh Failed",

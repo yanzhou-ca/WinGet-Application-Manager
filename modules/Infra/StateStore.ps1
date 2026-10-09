@@ -141,10 +141,71 @@ function Start-StateSave {
 
 <#
 .SYNOPSIS
+    Protects the current state file before it is replaced or after it proved unreadable.
+.DESCRIPTION
+    A state file this build cannot read (written by a newer version, or corrupt) used to be
+    overwritten by the next save with an empty state -- the shutdown save runs even though the
+    restore failed. So:
+      * a readable state file is copied to state.json.bak before being replaced;
+      * an unreadable one is kept as state.json.unreadable-<hash> (one copy per distinct content)
+        and never becomes the .bak.
+.PARAMETER StatePath
+    Full path of state.json.
+#>
+function Backup-StateFileBeforeOverwrite {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$StatePath)
+
+    if (-not (Test-Path -LiteralPath $StatePath -PathType Leaf)) {
+        return
+    }
+
+    try {
+        $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 -ErrorAction Stop
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            return
+        }
+
+        $readable = $false
+        try {
+            $parsed = $raw | ConvertFrom-Json -ErrorAction Stop
+            [void](Convert-ApplicationStateSchema -LoadedState $parsed)
+            $readable = $true
+        }
+        catch {
+            Write-Debug "State file is not readable by this version: $($_.Exception.Message)"
+        }
+
+        if ($readable) {
+            Copy-Item -LiteralPath $StatePath -Destination ($StatePath + '.bak') -Force
+            return
+        }
+
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($raw))).Replace('-', '').Substring(0, 12)
+        }
+        finally {
+            $sha.Dispose()
+        }
+        $preserved = $StatePath + '.unreadable-' + $hash
+        if (-not (Test-Path -LiteralPath $preserved)) {
+            Copy-Item -LiteralPath $StatePath -Destination $preserved -Force
+            Write-LogMessage "The saved state could not be read by this version; a copy was kept at: $preserved" -Level Warning
+        }
+    }
+    catch {
+        Write-Debug "Could not back up the state file: $($_.Exception.Message)"
+    }
+}
+
+<#
+.SYNOPSIS
     Persists the current application state to disk.
 .DESCRIPTION
     Writes the state to the state.json file using an atomic write operation.
-    Only saves domains marked as dirty unless Force is specified.
+    Only saves domains marked as dirty unless Force is specified. A forced (shutdown) save waits
+    for a save that is already running; a routine save simply skips in that case.
 .PARAMETER Force
     Switch to force save even if no domains are marked dirty.
 #>
@@ -159,9 +220,23 @@ function Save-ApplicationState {
 
     $mutexAcquired = $false
     try {
-        $mutexAcquired = $Script:StateSaveMutex.WaitOne(0)
+        # A deferred save can safely skip (another one is in progress and a later one will follow); the
+        # forced save on shutdown cannot, or the last changes of the session are silently lost.
+        $waitMilliseconds = if ($Force) { 10000 } else { 0 }
+        try {
+            $mutexAcquired = $Script:StateSaveMutex.WaitOne($waitMilliseconds)
+        }
+        catch [System.Threading.AbandonedMutexException] {
+            # The previous owner died without releasing; ownership has passed to this thread.
+            $mutexAcquired = $true
+        }
         if (-not $mutexAcquired) {
-            Write-Debug 'State save skipped - another save operation is already running.'
+            if ($Force) {
+                Write-LogMessage 'State was not saved: another save operation did not finish in time.' -Level Warning
+            }
+            else {
+                Write-Debug 'State save skipped - another save operation is already running.'
+            }
             return
         }
 
@@ -274,8 +349,9 @@ function Save-ApplicationState {
 
         $tempPath = $statePath + ".$PID.tmp"
         $json = $stateData | ConvertTo-Json -Depth 12
-        Set-Content -Path $tempPath -Value $json -Encoding UTF8
-        Move-Item $tempPath $statePath -Force
+        Write-Utf8NoBomFile -Path $tempPath -Content $json
+        Backup-StateFileBeforeOverwrite -StatePath $statePath
+        Move-Item -LiteralPath $tempPath -Destination $statePath -Force
 
         # Dirty flags for $domainsToSave were already cleared optimistically before the
         # snapshot, so there is nothing to clear here on the success path.
@@ -465,6 +541,8 @@ function Restore-ApplicationState {
     }
     catch {
         Write-LogMessage "Failed to restore application state: $($_.Exception.Message)" -Level Warning
+        # Keep what could not be read before anything (the shutdown save) replaces it.
+        Backup-StateFileBeforeOverwrite -StatePath $statePath
         Initialize-StateStore
     }
 }
@@ -511,7 +589,7 @@ function Move-LegacyPinFile {
     }
 
     try {
-        $content = Get-Content -Path $legacyPath -Raw -ErrorAction SilentlyContinue
+        $content = Get-Content -Path $legacyPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
         if ([string]::IsNullOrWhiteSpace($content)) {
             return 0
         }

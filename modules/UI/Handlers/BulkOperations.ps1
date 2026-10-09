@@ -345,6 +345,31 @@ function Start-BulkOperation {
 .PARAMETER BulkProgress
     Synchronized hashtable for progress reporting.
 #>
+function ConvertTo-BulkOperationAppBag {
+    [CmdletBinding()]
+    [OutputType([System.Management.Automation.PSObject])]
+    param([Parameter(Mandatory)]$Application)
+
+    # The worker runspace has its own empty pin registry, so the pinned version is resolved here, in the
+    # runspace that owns the registry, and travels with the app.
+    $pinnedVersion = $null
+    if (Get-Command -Name Get-PinnedVersion -ErrorAction SilentlyContinue) {
+        $pinnedVersion = Get-PinnedVersion -PackageId $Application.PackageId
+    }
+
+    return [PSCustomObject]@{
+        PackageId        = $Application.PackageId
+        Name             = $Application.Name
+        IsInstalled      = [bool]$Application.IsInstalled
+        HasUpdate        = [bool]$Application.HasUpdate
+        Source           = $Application.Source
+        AvailableVersion = $Application.AvailableVersion
+        CurrentVersion   = $Application.CurrentVersion
+        DesiredVersion   = $Application.DesiredVersion
+        PinnedVersion    = $pinnedVersion
+    }
+}
+
 function Initialize-BulkOperationRunspace {
     [CmdletBinding()]
     param(
@@ -383,18 +408,7 @@ function Initialize-BulkOperationRunspace {
     # Marshal apps as plain property bags. PowerShell classes are per-runspace types, so an
     # [ApplicationInfo] instance from this runspace cannot bind to the child runspace's
     # [ApplicationInfo]-typed parameters -- pass the properties the worker actually reads.
-    $appBags = @($Applications | ForEach-Object {
-        [PSCustomObject]@{
-            PackageId        = $_.PackageId
-            Name             = $_.Name
-            IsInstalled      = [bool]$_.IsInstalled
-            HasUpdate        = [bool]$_.HasUpdate
-            Source           = $_.Source
-            AvailableVersion = $_.AvailableVersion
-            CurrentVersion   = $_.CurrentVersion
-            DesiredVersion   = $_.DesiredVersion
-        }
-    })
+    $appBags = @($Applications | ForEach-Object { ConvertTo-BulkOperationAppBag -Application $_ })
 
     $runspace.SessionStateProxy.SetVariable("appsToAction", $appBags)
     $runspace.SessionStateProxy.SetVariable("OperationType", $OperationType)

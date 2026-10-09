@@ -160,9 +160,12 @@ function Invoke-SearchCommand {
                             $searchResults = $jobOutput
                         }
 
+                        # Rows come back from Start-Job as Deserialized.ApplicationInfo bags; rebuild live
+                        # objects so Install/Uninstall/Details/Download can bind them.
                         $localResults = @{}
-                        foreach ($app in $searchResults) {
-                            if ($app -and $app.PSObject.Properties['PackageId'] -and $app.PackageId) {
+                        foreach ($row in $searchResults) {
+                            $app = ConvertTo-LiveApplicationInfo -InputObject $row
+                            if ($app) {
                                 $localResults[$app.PackageId] = $app
                             }
                         }

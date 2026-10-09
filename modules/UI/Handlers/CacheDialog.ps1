@@ -2,9 +2,10 @@
 .SYNOPSIS
     Opens the WinGet System Installer Cache dialog.
 .DESCRIPTION
-    Displays cached installers in WinGet's system cache
-    ($env:LOCALAPPDATA\Microsoft\WinGet\Packages). Use Show-OfflineInstallerCacheDialog
-    in Infra/CacheManager.ps1 for the project offline installer cache.
+    Displays the installers winget has downloaded (%TEMP%\WinGet, see Get-WinGetInstallerCacheRoot).
+    Installed packages live in $env:LOCALAPPDATA\Microsoft\WinGet\Packages and are never listed
+    or deleted here. Use Show-OfflineInstallerCacheDialog in Infra/CacheManager.ps1 for the
+    project offline installer cache.
 #>
 function Show-CacheDialog {
     [CmdletBinding()]
@@ -36,7 +37,7 @@ function Show-CacheDialog {
             Text = "Cache Location:"; FontWeight = [AppConfiguration]::Weights.SemiBold; Margin = "0,0,0,$([AppConfiguration]::Spacing.XS)"
         }
         $cacheDirValue = New-Object System.Windows.Controls.TextBox -Property @{
-            Text = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+            Text = Get-WinGetInstallerCacheRoot
             IsReadOnly = $true; HorizontalAlignment = "Stretch"
         }
         $headerPanel.Children.Add($cacheDirLabel) | Out-Null
@@ -177,10 +178,10 @@ function Show-CacheDialog {
         $refreshBtn.Add_Click({ & $startCacheRefresh })
 
         $clearBtn.Add_Click({
-            $cacheDir = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+            $cacheDir = Get-WinGetInstallerCacheRoot
             $result = [System.Windows.MessageBox]::Show(
                 $cacheWindow,
-                "Are you sure you want to clear the installer cache?`n`nThis will delete:`n$cacheDir",
+                "Delete the installers winget has downloaded?`n`nThis removes the contents of:`n$cacheDir`n`nInstalled applications are not affected.",
                 "Confirm Cache Clear",
                 [System.Windows.MessageBoxButton]::YesNo,
                 [System.Windows.MessageBoxImage]::Warning,
@@ -188,13 +189,21 @@ function Show-CacheDialog {
             )
             if ($result -eq [System.Windows.MessageBoxResult]::Yes) {
                 $clearResult = Clear-InstallerCache -Force
+                & $startCacheRefresh
                 if ($clearResult) {
-                    & $startCacheRefresh
                     [System.Windows.MessageBox]::Show(
                         "Installer cache cleared successfully.",
                         "Cache Cleared",
                         "OK",
                         "Information"
+                    )
+                }
+                else {
+                    [System.Windows.MessageBox]::Show(
+                        "Some downloaded installers could not be removed (an installation may still be using them). See the log for details.",
+                        "Cache Not Fully Cleared",
+                        "OK",
+                        "Warning"
                     )
                 }
             }

@@ -15,6 +15,13 @@ Describe 'RefreshInProgress session lifecycle' {
     }
 
     AfterAll {
+        # Initialize-ApplicationRuntime started observability against the temp folder deleted below; the
+        # state object is a process-lifetime singleton, so later test files would keep writing events there
+        # ("Failed to emit observability event: Could not find a part of the path").
+        $Script:State.Observability.Initialized = $false
+        $Script:State.Observability.EventLogPath = $null
+        $Script:State.Observability.SummaryPath = $null
+        Restore-TempAppData
         if ($script:TempAppData -and (Test-Path $script:TempAppData)) {
             Remove-Item -LiteralPath $script:TempAppData -Recurse -Force -ErrorAction SilentlyContinue
         }

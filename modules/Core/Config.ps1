@@ -257,8 +257,16 @@ if (-not (Test-Path $Script:State.SettingsFilePath)) {
 
 try {
     Write-Debug "Loading existing settings file from $($Script:State.SettingsFilePath)."
-    $content = Get-Content -Path $Script:State.SettingsFilePath -Raw -ErrorAction Stop
+    # Save-Settings writes UTF-8 without a BOM; Windows PowerShell 5.1 reads BOM-less files as ANSI
+    # unless told otherwise, which turned CJK / accented keywords into mojibake on every load.
+    $content = Get-Content -Path $Script:State.SettingsFilePath -Raw -Encoding UTF8 -ErrorAction Stop
     $jsonObj = $content | ConvertFrom-Json -ErrorAction Stop
+
+    # Default categories the user deleted on purpose; they must not be merged back in below.
+    $deletedCategories = @()
+    if ($jsonObj.PSObject.Properties['DeletedCategories'] -and $null -ne $jsonObj.DeletedCategories) {
+        $deletedCategories = @($jsonObj.DeletedCategories | ForEach-Object { [string]$_ })
+    }
 
     # Convert PSCustomObject to hashtable for PS 5.1 compatibility
     $userSettings = @{}
@@ -271,6 +279,7 @@ try {
 
     $finalSettings = @{ CategoryMappings = @{} }
     foreach ($key in $defaultSettings.CategoryMappings.Keys) {
+        if ($key -in $deletedCategories) { continue }
         $finalSettings.CategoryMappings[$key] = @() + $defaultSettings.CategoryMappings[$key]
     }
 
@@ -324,7 +333,16 @@ try {
         throw "Settings directory is a symlink/junction, which may indicate a security issue. Aborting save."
     }
 
-    $json = $Settings | ConvertTo-Json -Depth 10
+    # Record which built-in categories are absent so Get-ApplicationSettings does not re-merge
+    # them on the next load (the grid lets users delete rows; the defaults would silently return).
+    $toSave = @{}
+    foreach ($settingKey in $Settings.Keys) { $toSave[$settingKey] = $Settings[$settingKey] }
+    if ($Settings.ContainsKey('CategoryMappings') -and $Settings.CategoryMappings -is [System.Collections.IDictionary]) {
+        $builtIn = (Get-DefaultSettings).CategoryMappings
+        $toSave['DeletedCategories'] = @($builtIn.Keys | Where-Object { -not $Settings.CategoryMappings.Contains($_) } | Sort-Object)
+    }
+
+    $json = $toSave | ConvertTo-Json -Depth 10
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($tempFile, $json, $utf8NoBom)
 

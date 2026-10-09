@@ -144,7 +144,12 @@ class AppConfiguration {
         WinGetCapability = 10
         WinGetList       = 360
         WinGetSearch     = 90
-        WinGetInstall    = 300
+        # Hitting an install/import timeout kills winget AND the installer it started, which can
+        # leave Visual Studio, Office or a driver half-installed, so these are deliberately generous.
+        # Override per machine with WINGETAPP_TIMEOUT_<KEY> (for example WINGETAPP_TIMEOUT_WINGETINSTALL).
+        WinGetInstall    = 1800
+        WinGetImport     = 3600
+        WinGetDownload   = 900
         WinGetConfigure  = 600
         UIEventPumpMs    = 100
     }

@@ -143,7 +143,7 @@ $Document.HeaderTextBlock = New-Object System.Windows.Controls.TextBlock -Proper
 $closeButton = New-Object System.Windows.Controls.Button -Property @{
     Content = "x"; FontWeight = [AppConfiguration]::Weights.SemiBold; Width = 28; Height = 28; Margin = "$([AppConfiguration]::Spacing.S),0,0,0"
     BorderThickness = "0"; Background = [System.Windows.Media.Brushes]::Transparent; Tag = $tabItem
-    ToolTip = "Close this tab (Ctrl+W)"
+    ToolTip = "Close this tab"
 }
 $closeButton.Add_MouseEnter({
     $colors = [AppConfiguration]::GetEffectiveColors()
@@ -166,7 +166,7 @@ $closeButton.Add_Click({
 $headerGrid.Children.Add($Document.HeaderTextBlock) | Out-Null
 $headerGrid.Children.Add($closeButton) | Out-Null
 
-Set-ControlAccessibility -Control $closeButton -Name "Close document tab" -HelpText "Ctrl+W"
+Set-ControlAccessibility -Control $closeButton -Name "Close document tab"
 
 $Document.ListView = New-ApplicationListView -ViewType "Document"
 

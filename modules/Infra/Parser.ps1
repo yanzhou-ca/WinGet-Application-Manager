@@ -225,6 +225,8 @@ function Invoke-WinGetQuery {
                     Rows         = $rows
                     Parser       = "json"
                     ErrorMessage = ""
+                    ExitCode     = 0
+                    NoResults    = $false
                 }
             }
         }
@@ -246,11 +248,19 @@ function Invoke-WinGetQuery {
     $finalArgs = Get-WinGetArguments -BaseArgs $BaseArgs -CommandName $CommandName
     $fallbackResult = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $timeoutSeconds -RetryCount $RetryCount -RetryDelaySeconds 1
     if (-not $fallbackResult.Success) {
+        # 0x8A150014 NO_APPLICATIONS_FOUND is how winget says "nothing matched" ("No package found
+        # matching input criteria.", "No installed package found...", "No applicable update
+        # found."). The exit code is language independent; the English text is only a fallback for
+        # callers that do not carry an exit code.
+        $noResults = ($fallbackResult.ExitCode -eq -1978335212) -or
+                     ([string]$fallbackResult.ErrorMessage -match 'No (installed )?package found matching input criteria|No applicable update found')
         return [PSCustomObject]@{
             Success      = $false
             Rows         = @()
             Parser       = "none"
             ErrorMessage = $fallbackResult.ErrorMessage
+            ExitCode     = $fallbackResult.ExitCode
+            NoResults    = [bool]$noResults
         }
     }
 
@@ -260,6 +270,8 @@ function Invoke-WinGetQuery {
         Rows         = $rows
         Parser       = "table"
         ErrorMessage = ""
+        ExitCode     = 0
+        NoResults    = $false
     }
 
 }

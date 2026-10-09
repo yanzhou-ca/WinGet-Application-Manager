@@ -424,9 +424,9 @@ function New-MainWindowLayout {
     $tier1Grid.Children.Add($queryStack) | Out-Null
 
     $Script:State.GUI.RefreshBtn = New-WindowCommandButton -Content (Get-LocalizedText -Key 'RefreshButton' -Fallback 'Refresh') -Tooltip 'Refresh the application database (F5)' -TabIndex 20 -Width $workBtnWidth
-    $Script:State.GUI.UpdatesBtn = New-WindowCommandButton -Content 'Updates' -Tooltip 'Filter to show only available updates (Ctrl+U)' -TabIndex 21 -Width $workBtnWidth
+    $Script:State.GUI.UpdatesBtn = New-WindowCommandButton -Content 'Updates' -Tooltip 'Filter to show only available updates' -TabIndex 21 -Width $workBtnWidth
     $Script:State.GUI.UpgradeAllBtn = New-WindowCommandButton -Content 'Upgrade All' -Tooltip 'Upgrade all packages with available updates' -TabIndex 22 -Width $workBtnWidth
-    $Script:State.GUI.CacheBtn = New-WindowCommandButton -Content 'Cache' -Tooltip 'View and manage offline installer cache' -TabIndex 23 -Width $workBtnWidth
+    $Script:State.GUI.CacheBtn = New-WindowCommandButton -Content 'Cache' -Tooltip 'Show and clear the installers winget has downloaded' -TabIndex 23 -Width $workBtnWidth
 
     $Script:State.GUI.UpdatesCountRun = New-Object System.Windows.Documents.Run
     $updatesTextBlock = New-Object System.Windows.Controls.TextBlock
