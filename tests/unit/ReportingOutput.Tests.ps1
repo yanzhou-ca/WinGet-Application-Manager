@@ -42,6 +42,21 @@ Describe 'Report export output' {
         }
     }
 
+    It 'neutralizes spreadsheet formulas in CSV cells' {
+        $model = [PSCustomObject]@{
+            Sections = @([PSCustomObject]@{
+                Columns = @('Name', 'PackageId')
+                Rows = @([PSCustomObject]@{ Name = '=1+1'; PackageId = '@SUM(A1)' })
+            })
+        }
+
+        $csv = ConvertTo-ReportCsv -Model $model
+        $row = @($csv | ConvertFrom-Csv)[0]
+
+        $row.Name | Should -Be "'=1+1"
+        $row.PackageId | Should -Be "'@SUM(A1)"
+    }
+
     It 'produces an SBOM with zero packages for an empty inventory' {
         $json = ConvertTo-SpdxSbom -Applications @() | ConvertFrom-Json
         @($json.packages).Count | Should -Be 0

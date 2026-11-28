@@ -1,3 +1,128 @@
+function Get-SourceEditParameters {
+    [CmdletBinding()]
+    param([string]$Name, [string]$Header, [bool]$ExplicitChecked, [object[]]$Sources)
+
+    $parameters = @{ Name = $Name }
+    if (-not [string]::IsNullOrWhiteSpace($Header)) { $parameters['Header'] = $Header }
+    $source = @($Sources | Where-Object { $_.Name -eq $Name } | Select-Object -First 1)[0]
+    if ($source) {
+        if ($ExplicitChecked -ne [bool]$source.Explicit) { $parameters['Explicit'] = $ExplicitChecked }
+    }
+    elseif ($ExplicitChecked) {
+        $parameters['Explicit'] = $true
+    }
+    return $parameters
+}
+
+function Write-ToolsExportFile {
+    [CmdletBinding()]
+    param([string]$Path, [AllowEmptyString()][string]$Content)
+
+    try {
+        $resolved = Test-SafePathPolicy -Path $Path -AllowNonExisting
+        Write-Utf8NoBomFile -Path $resolved -Content $Content
+        return $true
+    }
+    catch {
+        Write-LogMessage "Tools export failed: $($_.Exception.Message)" -Level Error
+        return $false
+    }
+}
+
+function Start-ToolsMutation {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [ValidateSet(
+            'Add-WinGetSource','Edit-WinGetSource','Update-WinGetSource','Remove-WinGetSource','Reset-WinGetSource','Export-WinGetSource',
+            'Add-WinGetPin','Remove-WinGetPin','Reset-WinGetPins',
+            'Set-WinGetAdminSetting','Reset-WinGetAdminSetting','Export-WinGetSettings',
+            'Get-WinGetConfiguration','Test-WinGetConfiguration','Test-WinGetConfigurationState','Invoke-WinGetConfiguration',
+            'Invoke-WinGetConfigurationHistory','Export-WinGetConfiguration','Invoke-ApplicationRepair','Clear-InstallerCache'
+        )][string]$Command,
+        [Parameter(Mandatory)][hashtable]$Parameters,
+        [System.Windows.Controls.Button]$TriggerButton,
+        [Parameter(Mandatory)][string]$SuccessMessage,
+        [Parameter(Mandatory)][string]$FailureMessage,
+        [scriptblock]$OnSuccess,
+        [switch]$ShowResult
+    )
+
+    if ($TriggerButton) { $TriggerButton.IsEnabled = $false }
+    try {
+        $moduleRoot = Get-BackgroundModuleRootAbsolute
+        $job = Start-Job -ScriptBlock {
+            param($ModuleRoot, $CommandName, $CommandParameters)
+            try {
+                foreach ($module in @(
+                    'Core/Types.ps1','Core/State.ps1','Observability/Observability.ps1','Core/Utilities.ps1',
+                    'Core/Config.ps1','Infra/Parser.ps1','Infra/WinGet.ps1','Infra/RepairEngine.ps1','App/Security.ps1','App/Services.ps1'
+                )) {
+                    . (Join-Path $ModuleRoot $module)
+                }
+                $raw = & $CommandName @CommandParameters
+                if ($raw -is [bool]) {
+                    return [pscustomobject]@{ Success = $raw; ErrorMessage = ''; Output = '' }
+                }
+                if ($raw -and $raw.PSObject.Properties['Success']) {
+                    return [pscustomobject]@{ Success = [bool]$raw.Success; ErrorMessage = [string]$raw.ErrorMessage; Output = [string]$raw.Output }
+                }
+                return [pscustomobject]@{ Success = [bool]$raw; ErrorMessage = ''; Output = ''; Data = $raw }
+            }
+            catch {
+                return [pscustomobject]@{ Success = $false; ErrorMessage = $_.Exception.Message }
+            }
+        } -ArgumentList $moduleRoot, $Command, $Parameters
+        Register-UiBackgroundJob -Job $job -Name "Tools.$Command" | Out-Null
+
+        $timer = New-Object System.Windows.Threading.DispatcherTimer
+        $timer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $timer.Tag = [pscustomobject]@{
+            Job = $job
+            TriggerButton = $TriggerButton
+            SuccessMessage = $SuccessMessage
+            FailureMessage = $FailureMessage
+            OnSuccess = $OnSuccess
+            ShowResult = [bool]$ShowResult
+        }
+        $timer.Add_Tick({
+            $context = $this.Tag
+            if ($context.Job.State -notin @('Completed','Failed','Stopped')) { return }
+            $this.Stop()
+            try {
+                $result = Receive-Job -Job $context.Job -ErrorAction SilentlyContinue | Select-Object -First 1
+                $callbackSucceeded = $true
+                if ($result -and $result.Success -and $context.OnSuccess) {
+                    $callbackResult = & $context.OnSuccess $result
+                    if ($null -ne $callbackResult) { $callbackSucceeded = [bool]$callbackResult }
+                }
+                if ($result -and $result.Success -and $callbackSucceeded) {
+                    if ($context.ShowResult) { [System.Windows.MessageBox]::Show($context.SuccessMessage, "WinGet Tools", "OK", "Information") | Out-Null }
+                }
+                elseif ($context.ShowResult) {
+                    $message = if ($result -and $result.ErrorMessage) { $result.ErrorMessage } else { $context.FailureMessage }
+                    [System.Windows.MessageBox]::Show($message, "WinGet Tools", "OK", "Error") | Out-Null
+                }
+            }
+            catch {
+                Write-LogMessage "Tools operation failed: $($_.Exception.Message)" -Level Error
+            }
+            finally {
+                Unregister-UiBackgroundJob -Job $context.Job
+                Remove-Job -Job $context.Job -Force -ErrorAction SilentlyContinue
+                if ($context.TriggerButton) { $context.TriggerButton.IsEnabled = $true }
+            }
+        })
+        $timer.Start()
+        return [pscustomobject]@{ Job = $job; Timer = $timer }
+    }
+    catch {
+        if ($TriggerButton) { $TriggerButton.IsEnabled = $true }
+        Write-LogMessage "Unable to start tools operation: $($_.Exception.Message)" -Level Error
+        return $null
+    }
+}
+
 function Start-WinGetToolsListRefresh {
     [CmdletBinding()]
     param(
@@ -11,6 +136,7 @@ function Start-WinGetToolsListRefresh {
         [System.Windows.Controls.Button]$TriggerButton
     )
 
+    $Script:ToolsRefreshGeneration++
     if ($TriggerButton) {
         $TriggerButton.IsEnabled = $false
     }
@@ -52,6 +178,8 @@ function Start-WinGetToolsListRefresh {
                         [PSCustomObject]@{
                             Display = "$($_.Name) | $($_.Argument) | Explicit: $($_.Explicit)"
                             Name = $_.Name
+                            Argument = $_.Argument
+                            Explicit = [bool]$_.Explicit
                         }
                     })
                 }
@@ -94,6 +222,7 @@ function Start-WinGetToolsListRefresh {
         Kind = $Kind
         ListControl = $ListControl
         TriggerButton = $TriggerButton
+        Generation = $Script:ToolsRefreshGeneration
     }
 
     $timer = New-Object System.Windows.Threading.DispatcherTimer
@@ -107,12 +236,19 @@ function Start-WinGetToolsListRefresh {
         }
 
         $this.Stop()
+        if ($ctx.Generation -ne $Script:ToolsRefreshGeneration) {
+            Remove-Job -Job $ctx.Job -Force -ErrorAction SilentlyContinue
+            $ctx.Job = $null
+            if ($ctx.TriggerButton) { $ctx.TriggerButton.IsEnabled = $true }
+            return
+        }
         try {
             $result = Receive-Job -Job $ctx.Job -ErrorAction SilentlyContinue | Select-Object -First 1
             $ctx.ListControl.Items.Clear()
 
             if ($result -and $result.Success) {
                 $rows = @($result.Rows)
+                $ctx.ListControl.Tag = $rows
                 foreach ($row in $rows) {
                     if ($row.Display) {
                         $ctx.ListControl.Items.Add($row.Display) | Out-Null
@@ -236,6 +372,13 @@ function Show-WinGetToolsWindow {
         $sourceTrustCombo.SelectedIndex = 0
         $sourceHeaderBox = New-Object System.Windows.Controls.TextBox -Property @{ MinWidth = 260; HorizontalAlignment = "Stretch"; Margin = "0,0,$([AppConfiguration]::Spacing.S),$([AppConfiguration]::Spacing.S)"; ToolTip = "Optional REST source header" }
         $sourceExplicitCheck = New-Object System.Windows.Controls.CheckBox -Property @{ Content = "Explicit"; Margin = "0,0,$([AppConfiguration]::Spacing.S),$([AppConfiguration]::Spacing.S)"; ToolTip = "Require commands to target this source directly" }
+        $sourceNameBox.Add_TextChanged({
+            $selectedSource = @($sourceList.Tag | Where-Object { $_.Name -eq $sourceNameBox.Text.Trim() } | Select-Object -First 1)[0]
+            if ($selectedSource) {
+                $sourceExplicitCheck.IsChecked = [bool]$selectedSource.Explicit
+                $sourceArgBox.Text = [string]$selectedSource.Argument
+            }
+        })
 
         foreach ($control in @($sourceNameBox, $sourceArgBox, $sourceTypeCombo, $sourceTrustCombo, $sourceHeaderBox, $sourceExplicitCheck)) {
             $sourceForm.Children.Add($control) | Out-Null
@@ -266,9 +409,9 @@ function Show-WinGetToolsWindow {
             if (-not [string]::IsNullOrWhiteSpace($sourceHeaderBox.Text)) { $params['Header'] = $sourceHeaderBox.Text }
             if ($sourceExplicitCheck.IsChecked -eq $true) { $params['Explicit'] = $true }
 
-            $success = Add-WinGetSource @params
-            & $showResult $success "Source" "Source saved." ""
-            if ($success) { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
+            Start-ToolsMutation -Command 'Add-WinGetSource' -Parameters $params -TriggerButton $sourceAddBtn `
+                -SuccessMessage 'Source saved.' -FailureMessage 'Source add failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
         })
         $sourceEditBtn.Add_Click({
             if ([string]::IsNullOrWhiteSpace($sourceNameBox.Text)) {
@@ -276,13 +419,15 @@ function Show-WinGetToolsWindow {
                 return
             }
 
-            $success = Edit-WinGetSource -Name $sourceNameBox.Text -Explicit ([bool]($sourceExplicitCheck.IsChecked -eq $true)) -Header $sourceHeaderBox.Text
-            & $showResult $success "Source" "Source updated." ""
-            if ($success) { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
+            $editParameters = Get-SourceEditParameters -Name $sourceNameBox.Text -Header $sourceHeaderBox.Text -ExplicitChecked ([bool]($sourceExplicitCheck.IsChecked -eq $true)) -Sources @($sourceList.Tag)
+            Start-ToolsMutation -Command 'Edit-WinGetSource' -Parameters $editParameters -TriggerButton $sourceEditBtn `
+                -SuccessMessage 'Source updated.' -FailureMessage 'Source update failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
         })
         $sourceUpdateBtn.Add_Click({
-            $success = Update-WinGetSource -Name $sourceNameBox.Text
-            & $showResult $success "Source" "Source update completed." ""
+            Start-ToolsMutation -Command 'Update-WinGetSource' -Parameters @{ Name = $sourceNameBox.Text } -TriggerButton $sourceUpdateBtn `
+                -SuccessMessage 'Source update completed.' -FailureMessage 'Source update failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
         })
         $sourceExportBtn.Add_Click({
             $saveDialog = New-Object Microsoft.Win32.SaveFileDialog -Property @{
@@ -291,11 +436,9 @@ function Show-WinGetToolsWindow {
                 Title = "Export source configuration"
             }
             if ($saveDialog.ShowDialog()) {
-                $result = Export-WinGetSource -Name $sourceNameBox.Text
-                if ($result.Success -and $result.Output) {
-                    Set-Content -Path $saveDialog.FileName -Value $result.Output -Encoding UTF8
-                }
-                & $showResult ([bool]$result.Success) "Source Export" "Source export written to $($saveDialog.FileName)." $result.ErrorMessage
+                Start-ToolsMutation -Command 'Export-WinGetSource' -Parameters @{ Name = $sourceNameBox.Text } -TriggerButton $sourceExportBtn `
+                    -SuccessMessage "Source export written to $($saveDialog.FileName)." -FailureMessage 'Source export failed.' `
+                    -OnSuccess { param($operation) Write-ToolsExportFile -Path $saveDialog.FileName -Content $operation.Output }
             }
         })
         $sourceRemoveBtn.Add_Click({
@@ -306,16 +449,16 @@ function Show-WinGetToolsWindow {
 
             $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Remove source '$($sourceNameBox.Text)'?", "Remove Source", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
-            $success = Remove-WinGetSource -Name $sourceNameBox.Text
-            & $showResult $success "Source" "Source removed." ""
-            if ($success) { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
+            Start-ToolsMutation -Command 'Remove-WinGetSource' -Parameters @{ Name = $sourceNameBox.Text } -TriggerButton $sourceRemoveBtn `
+                -SuccessMessage 'Source removed.' -FailureMessage 'Source remove failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
         })
         $sourceResetBtn.Add_Click({
             $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Reset WinGet sources to the defaults? This removes non-default sources.", "Reset WinGet sources", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
-            $success = Reset-WinGetSource -Name $sourceNameBox.Text -Force
-            & $showResult $success "Source" "Sources reset." ""
-            if ($success) { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
+            Start-ToolsMutation -Command 'Reset-WinGetSource' -Parameters @{ Name = $sourceNameBox.Text; Force = $true } -TriggerButton $sourceResetBtn `
+                -SuccessMessage 'Sources reset.' -FailureMessage 'Source reset failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Sources' -ListControl $sourceList -TriggerButton $sourceRefreshBtn) }
         })
 
         foreach ($button in @($sourceRefreshBtn, $sourceAddBtn, $sourceEditBtn, $sourceUpdateBtn, $sourceExportBtn, $sourceRemoveBtn, $sourceResetBtn)) {
@@ -358,9 +501,11 @@ function Show-WinGetToolsWindow {
                 return
             }
 
-            $success = Add-WinGetPin -PackageId $pinPackageBox.Text -Version $pinVersionBox.Text -Source $pinSourceBox.Text -Blocking:($pinBlockingCheck.IsChecked -eq $true) -Installed:($pinInstalledCheck.IsChecked -eq $true)
-            & $showResult $success "Pin" "Native WinGet pin added." ""
-            if ($success) { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Pins' -ListControl $pinList -TriggerButton $pinRefreshBtn) }
+            Start-ToolsMutation -Command 'Add-WinGetPin' -Parameters @{
+                PackageId = $pinPackageBox.Text; Version = $pinVersionBox.Text; Source = $pinSourceBox.Text
+                Blocking = ($pinBlockingCheck.IsChecked -eq $true); Installed = ($pinInstalledCheck.IsChecked -eq $true)
+            } -TriggerButton $pinAddBtn -SuccessMessage 'Native WinGet pin added.' -FailureMessage 'Pin add failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Pins' -ListControl $pinList -TriggerButton $pinRefreshBtn) }
         })
         $pinRemoveBtn.Add_Click({
             if ([string]::IsNullOrWhiteSpace($pinPackageBox.Text)) {
@@ -368,16 +513,19 @@ function Show-WinGetToolsWindow {
                 return
             }
 
-            $success = Remove-WinGetPin -PackageId $pinPackageBox.Text -Source $pinSourceBox.Text -Installed:($pinInstalledCheck.IsChecked -eq $true)
-            & $showResult $success "Pin" "Native WinGet pin removed." ""
-            if ($success) { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Pins' -ListControl $pinList -TriggerButton $pinRefreshBtn) }
+            $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Remove the native WinGet pin for '$($pinPackageBox.Text)'?", "Remove Pin", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
+            if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
+            Start-ToolsMutation -Command 'Remove-WinGetPin' -Parameters @{
+                PackageId = $pinPackageBox.Text; Source = $pinSourceBox.Text; Installed = ($pinInstalledCheck.IsChecked -eq $true)
+            } -TriggerButton $pinRemoveBtn -SuccessMessage 'Native WinGet pin removed.' -FailureMessage 'Pin remove failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Pins' -ListControl $pinList -TriggerButton $pinRefreshBtn) }
         })
         $pinResetBtn.Add_Click({
             $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Reset all native WinGet pins?", "Reset Pins", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
-            $success = Reset-WinGetPins -Source $pinSourceBox.Text -Force
-            & $showResult $success "Pin" "Native WinGet pins reset." ""
-            if ($success) { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Pins' -ListControl $pinList -TriggerButton $pinRefreshBtn) }
+            Start-ToolsMutation -Command 'Reset-WinGetPins' -Parameters @{ Source = $pinSourceBox.Text; Force = $true } -TriggerButton $pinResetBtn `
+                -SuccessMessage 'Native WinGet pins reset.' -FailureMessage 'Pin reset failed.' `
+                -OnSuccess { & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Pins' -ListControl $pinList -TriggerButton $pinRefreshBtn) }
         })
         foreach ($button in @($pinRefreshBtn, $pinAddBtn, $pinRemoveBtn, $pinResetBtn)) {
             $pinButtons.Children.Add($button) | Out-Null
@@ -416,11 +564,9 @@ function Show-WinGetToolsWindow {
                 Title = "Export WinGet settings"
             }
             if ($saveDialog.ShowDialog()) {
-                $result = Export-WinGetSettings
-                if ($result.Success -and $result.Output) {
-                    Set-Content -Path $saveDialog.FileName -Value $result.Output -Encoding UTF8
-                }
-                & $showResult ([bool]$result.Success) "Settings Export" "Settings export written to $($saveDialog.FileName)." $result.ErrorMessage
+                Start-ToolsMutation -Command 'Export-WinGetSettings' -Parameters @{} -TriggerButton $exportSettingsBtn `
+                    -SuccessMessage "Settings export written to $($saveDialog.FileName)." -FailureMessage 'Settings export failed.' `
+                    -OnSuccess { param($operation) Write-ToolsExportFile -Path $saveDialog.FileName -Content $operation.Output }
             }
         })
         $adminSetBtn.Add_Click({
@@ -428,21 +574,23 @@ function Show-WinGetToolsWindow {
                 [System.Windows.MessageBox]::Show($toolsWindow, "Administrator setting name is required.", "Settings", "OK", "Warning") | Out-Null
                 return
             }
-            if ([string]$adminStateCombo.SelectedItem -eq "Disable") {
-                $result = Set-WinGetAdminSetting -Name $adminNameBox.Text -Disable
-            }
-            else {
-                $result = Set-WinGetAdminSetting -Name $adminNameBox.Text -Enable
-            }
-            & $showResult ([bool]$result.Success) "Settings" "Administrator setting updated." $result.ErrorMessage
+            $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Change administrator setting '$($adminNameBox.Text)' to '$([string]$adminStateCombo.SelectedItem)'?", "Set Admin Setting", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
+            if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
+            $adminParameters = @{ Name = $adminNameBox.Text }
+            if ([string]$adminStateCombo.SelectedItem -eq "Disable") { $adminParameters['Disable'] = $true }
+            else { $adminParameters['Enable'] = $true }
+            Start-ToolsMutation -Command 'Set-WinGetAdminSetting' -Parameters $adminParameters -TriggerButton $adminSetBtn `
+                -SuccessMessage 'Administrator setting updated.' -FailureMessage 'Administrator setting update failed.'
         })
         $adminResetBtn.Add_Click({
             if ([string]::IsNullOrWhiteSpace($adminNameBox.Text)) {
                 [System.Windows.MessageBox]::Show($toolsWindow, "Administrator setting name is required.", "Settings", "OK", "Warning") | Out-Null
                 return
             }
-            $result = Reset-WinGetAdminSetting -Name $adminNameBox.Text
-            & $showResult ([bool]$result.Success) "Settings" "Administrator setting reset." $result.ErrorMessage
+            $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Reset administrator setting '$($adminNameBox.Text)'?", "Reset Admin Setting", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
+            if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
+            Start-ToolsMutation -Command 'Reset-WinGetAdminSetting' -Parameters @{ Name = $adminNameBox.Text } -TriggerButton $adminResetBtn `
+                -SuccessMessage 'Administrator setting reset.' -FailureMessage 'Administrator setting reset failed.'
         })
         $settingsTab.Content = & $wrapScroll $settingsPanel
         $tabControl.Items.Add($settingsTab) | Out-Null
@@ -503,24 +651,23 @@ function Show-WinGetToolsWindow {
             if ($dialog.ShowDialog()) { $configPathBox.Text = $dialog.FileName }
         })
         $configShowBtn.Add_Click({
-            $config = Get-WinGetConfiguration -FilePath $configPathBox.Text
-            $success = $null -ne $config
-            $message = if ($success) { "Configuration status: $($config.ValidationStatus)`n$($config.Description)" } else { "Unable to show configuration." }
-            [System.Windows.MessageBox]::Show($toolsWindow, $message, "Configuration", "OK", $(if ($success) { "Information" } else { "Error" })) | Out-Null
+            Start-ToolsMutation -Command 'Get-WinGetConfiguration' -Parameters @{ FilePath = $configPathBox.Text } -TriggerButton $configShowBtn `
+                -SuccessMessage 'Configuration loaded.' -FailureMessage 'Unable to show configuration.' -ShowResult:$false `
+                -OnSuccess { param($operation) [System.Windows.MessageBox]::Show($toolsWindow, "Configuration status: $($operation.Data.ValidationStatus)`n$($operation.Data.Description)", "Configuration", "OK", "Information") | Out-Null }
         })
         $configValidateBtn.Add_Click({
-            $success = Test-WinGetConfiguration -FilePath $configPathBox.Text
-            & $showResult $success "Configuration" "Configuration validation passed." "Configuration validation failed."
+            Start-ToolsMutation -Command 'Test-WinGetConfiguration' -Parameters @{ FilePath = $configPathBox.Text } -TriggerButton $configValidateBtn `
+                -SuccessMessage 'Configuration validation passed.' -FailureMessage 'Configuration validation failed.'
         })
         $configTestBtn.Add_Click({
-            $success = Test-WinGetConfigurationState -FilePath $configPathBox.Text
-            & $showResult $success "Configuration" "Configuration test passed." "Configuration test failed."
+            Start-ToolsMutation -Command 'Test-WinGetConfigurationState' -Parameters @{ FilePath = $configPathBox.Text } -TriggerButton $configTestBtn `
+                -SuccessMessage 'Configuration test passed.' -FailureMessage 'Configuration test failed.'
         })
         $configApplyBtn.Add_Click({
             $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Review and trust this configuration file before applying it.`n`nApply now?", "Apply Configuration", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
-            $success = Invoke-WinGetConfiguration -FilePath $configPathBox.Text
-            & $showResult $success "Configuration" "Configuration applied." "Configuration apply failed."
+            Start-ToolsMutation -Command 'Invoke-WinGetConfiguration' -Parameters @{ FilePath = $configPathBox.Text } -TriggerButton $configApplyBtn `
+                -SuccessMessage 'Configuration applied.' -FailureMessage 'Configuration apply failed.'
         })
         $historyRefreshBtn.Add_Click({
             & $trackRefresh (Start-WinGetToolsListRefresh -Kind 'Configurations' -ListControl $configHistoryList -TriggerButton $historyRefreshBtn)
@@ -532,20 +679,20 @@ function Show-WinGetToolsWindow {
             }
             $confirm = [System.Windows.MessageBox]::Show($toolsWindow, "Apply configuration history '$($historyBox.Text)'?", "Apply Configuration History", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning, [System.Windows.MessageBoxResult]::No)
             if ($confirm -ne [System.Windows.MessageBoxResult]::Yes) { return }
-            $success = Invoke-WinGetConfigurationHistory -HistoryIdentifier $historyBox.Text
-            & $showResult $success "Configuration" "Configuration history applied." "Configuration history apply failed."
+            Start-ToolsMutation -Command 'Invoke-WinGetConfigurationHistory' -Parameters @{ HistoryIdentifier = $historyBox.Text } -TriggerButton $historyApplyBtn `
+                -SuccessMessage 'Configuration history applied.' -FailureMessage 'Configuration history apply failed.'
         })
         $exportAllBtn.Add_Click({
-            $success = Export-WinGetConfiguration -OutputPath $exportPathBox.Text -All
-            & $showResult $success "Configuration Export" "Configuration export completed." "Configuration export failed."
+            Start-ToolsMutation -Command 'Export-WinGetConfiguration' -Parameters @{ OutputPath = $exportPathBox.Text; All = $true } -TriggerButton $exportAllBtn `
+                -SuccessMessage 'Configuration export completed.' -FailureMessage 'Configuration export failed.'
         })
         $exportPackageBtn.Add_Click({
-            $success = Export-WinGetConfiguration -OutputPath $exportPathBox.Text -PackageId $exportPackageBox.Text
-            & $showResult $success "Configuration Export" "Package configuration exported." "Package configuration export failed."
+            Start-ToolsMutation -Command 'Export-WinGetConfiguration' -Parameters @{ OutputPath = $exportPathBox.Text; PackageId = $exportPackageBox.Text } -TriggerButton $exportPackageBtn `
+                -SuccessMessage 'Package configuration exported.' -FailureMessage 'Package configuration export failed.'
         })
         $exportResourceBtn.Add_Click({
-            $success = Export-WinGetConfiguration -OutputPath $exportPathBox.Text -Module $exportModuleBox.Text -Resource $exportResourceBox.Text
-            & $showResult $success "Configuration Export" "Resource configuration exported." "Resource configuration export failed."
+            Start-ToolsMutation -Command 'Export-WinGetConfiguration' -Parameters @{ OutputPath = $exportPathBox.Text; Module = $exportModuleBox.Text; Resource = $exportResourceBox.Text } -TriggerButton $exportResourceBtn `
+                -SuccessMessage 'Resource configuration exported.' -FailureMessage 'Resource configuration export failed.'
         })
 
         $configTab.Content = & $wrapScroll $configPanel
@@ -561,7 +708,10 @@ function Show-WinGetToolsWindow {
         $toolsWindow.Add_Closed({
             foreach ($ctx in @($refreshContexts)) {
                 if ($ctx.Timer) { $ctx.Timer.Stop() }
-                if ($ctx.Job) { Remove-Job -Job $ctx.Job -Force -ErrorAction SilentlyContinue }
+                if ($ctx.Job) {
+                    Stop-Job -Job $ctx.Job -ErrorAction SilentlyContinue
+                    Remove-Job -Job $ctx.Job -Force -ErrorAction SilentlyContinue
+                }
             }
         })
 

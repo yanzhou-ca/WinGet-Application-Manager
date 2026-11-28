@@ -1,3 +1,10 @@
+function Test-ContextMenuKey {
+    [CmdletBinding()]
+    param([string]$Key, [System.Windows.Input.ModifierKeys]$Modifiers)
+
+    return ($Key -eq 'Application' -or ($Key -eq 'F10' -and ($Modifiers -band [System.Windows.Input.ModifierKeys]::Shift) -ne 0))
+}
+
 <#
 .SYNOPSIS
     Creates a new application ListView with GridView and context menu.
@@ -91,7 +98,7 @@ $listView.Add_ContextMenuOpening({
 })
 # Add keyboard context menu activation (Menu key or Shift+F10)
 $listView.Add_KeyDown({
-    if ($_.Key -eq "Application" -or ($_.Key -eq "F10" -and $_.Shift)) {
+    if (Test-ContextMenuKey -Key $_.Key -Modifiers $_.KeyboardDevice.Modifiers) {
         $currentListView = $this
         $isUserListTab = $false
         $parent = $currentListView.Parent
@@ -184,7 +191,7 @@ $Document.ListView.Add_ContextMenuOpening({
 })
 # Add keyboard context menu activation for document list view
 $Document.ListView.Add_KeyDown({
-    if ($_.Key -eq "Application" -or ($_.Key -eq "F10" -and $_.Shift)) {
+    if (Test-ContextMenuKey -Key $_.Key -Modifiers $_.KeyboardDevice.Modifiers) {
         $currentListView = $this
         $contextMenu = New-ApplicationContextMenu -ListView $currentListView -ForMyListTab $true
         if ($contextMenu -and $contextMenu.Items.Count -gt 0) {

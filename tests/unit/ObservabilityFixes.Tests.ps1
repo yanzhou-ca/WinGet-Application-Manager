@@ -47,6 +47,40 @@ Describe 'Observability duration and telemetry opt-out' {
         }
     }
 
+    Context 'Observability data safety' {
+        It 'redacts sensitive properties nested inside PSCustomObject values' {
+            $payload = [PSCustomObject]@{
+                Account = 'user'
+                Nested = [PSCustomObject]@{ Password = 'plain-text'; Token = 'abc123'; Safe = 'visible' }
+            }
+
+            $safe = ConvertTo-ObservabilitySafeData -Value $payload
+
+            $safe.Nested.Password | Should -Be '<redacted>'
+            $safe.Nested.Token | Should -Be '<redacted>'
+            $safe.Nested.Safe | Should -Be 'visible'
+        }
+
+        It 'redacts sensitive dictionary keys even when their values are not strings' {
+            $safe = ConvertTo-ObservabilitySafeData -Value @{ Password = 12345; Nested = @{ ApiKey = @('a', 'b') }; Count = 2 }
+
+            $safe.Password | Should -Be '<redacted>'
+            $safe.Nested.ApiKey | Should -Be '<redacted>'
+            $safe.Count | Should -Be 2
+        }
+
+        It 'disposes the observability mutex during shutdown' {
+            $Script:ObservabilityMutex = [System.Threading.Mutex]::new($false, "Local\WgamTestObservability_$PID")
+            try {
+                Close-Observability
+                $Script:ObservabilityMutex | Should -BeNullOrEmpty
+            }
+            finally {
+                if ($Script:ObservabilityMutex) { $Script:ObservabilityMutex.Dispose(); $Script:ObservabilityMutex = $null }
+            }
+        }
+    }
+
     Context 'WINGETAPP_TELEMETRY_OPTOUT=1' {
         BeforeEach {
             $env:WINGETAPP_TELEMETRY_OPTOUT = '1'

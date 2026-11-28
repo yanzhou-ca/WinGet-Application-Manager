@@ -38,6 +38,10 @@ Describe 'Export dialog file name follows the chosen format' {
         Set-ExportPathExtension -Path 'C:\Docs\inventory.txt' -FormatIndex 2 | Should -Be 'C:\Docs\inventory.txt'
     }
 
+    It 'reapplies the selected format after a browse selection' {
+        Set-ExportDialogPathFromSelection -Path 'C:\Docs\exported-apps.json' -FormatIndex 2 | Should -Be 'C:\Docs\exported-apps.ps1'
+    }
+
     It 'handles an empty path and a path without a directory' {
         Set-ExportPathExtension -Path '' -FormatIndex 2 | Should -Be ''
         Set-ExportPathExtension -Path 'apps.json' -FormatIndex 4 | Should -Be 'apps.csv'

@@ -19,19 +19,16 @@ function Resolve-ConsoleArtifactPath {
 
 if ([string]::IsNullOrWhiteSpace($RequestedPath)) {
     $reportDirectory = Join-Path $env:APPDATA "PowerShellAppManager\reports"
-    if (-not (Test-Path $reportDirectory)) {
-        $null = New-Item -Path $reportDirectory -ItemType Directory -Force
-    }
-
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    return Join-Path $reportDirectory "$ArtifactName-$stamp$Extension"
+    $resolvedPath = [System.IO.Path]::GetFullPath((Join-Path $reportDirectory "$ArtifactName-$stamp$Extension"))
+} else {
+    $resolvedPath = [System.IO.Path]::GetFullPath($RequestedPath)
 }
 
-$resolvedPath = [System.IO.Path]::GetFullPath($RequestedPath)
 $resolvedPath = Test-SafePathPolicy -Path $resolvedPath -AllowNonExisting
-$parentDirectory = Split-Path -Path $resolvedPath -Parent
-if ($parentDirectory -and -not (Test-Path $parentDirectory)) {
-    $null = New-Item -Path $parentDirectory -ItemType Directory -Force
+$parentDirectory = [System.IO.Path]::GetDirectoryName($resolvedPath)
+if ($parentDirectory -and -not (Test-Path -LiteralPath $parentDirectory)) {
+    $null = [System.IO.Directory]::CreateDirectory($parentDirectory)
 }
 
 return $resolvedPath
@@ -53,17 +50,15 @@ function Resolve-ConsoleCheckpointPath {
 
 if ([string]::IsNullOrWhiteSpace($RequestedPath)) {
     $checkpointDirectory = Join-Path $env:APPDATA "PowerShellAppManager\checkpoints"
-    if (-not (Test-Path $checkpointDirectory)) {
-        $null = New-Item -Path $checkpointDirectory -ItemType Directory -Force
-    }
-    return Join-Path $checkpointDirectory "console-apply-checkpoint.json"
+    $resolvedPath = [System.IO.Path]::GetFullPath((Join-Path $checkpointDirectory "console-apply-checkpoint.json"))
+} else {
+    $resolvedPath = [System.IO.Path]::GetFullPath($RequestedPath)
 }
 
-$resolvedPath = [System.IO.Path]::GetFullPath($RequestedPath)
 $resolvedPath = Test-SafePathPolicy -Path $resolvedPath -AllowNonExisting
-$parentDirectory = Split-Path -Path $resolvedPath -Parent
-if ($parentDirectory -and -not (Test-Path $parentDirectory)) {
-    $null = New-Item -Path $parentDirectory -ItemType Directory -Force
+$parentDirectory = [System.IO.Path]::GetDirectoryName($resolvedPath)
+if ($parentDirectory -and -not (Test-Path -LiteralPath $parentDirectory)) {
+    $null = [System.IO.Directory]::CreateDirectory($parentDirectory)
 }
 
 return $resolvedPath
@@ -102,37 +97,142 @@ return [PSCustomObject]@{
 .SYNOPSIS
     Loads an existing checkpoint state from disk, or returns a fresh state if none exists.
 .DESCRIPTION
-    Reads and validates a checkpoint file, verifying that the OperationType and PlanId
-    match the requested values. Returns a default state if the file is missing or corrupt.
+    Reads a checkpoint and verifies its identity. Resume callers use FailClosed so missing,
+    corrupt, stale, or schema-invalid state can never silently become a fresh apply.
 .PARAMETER CheckpointPath
     The path to the checkpoint JSON file.
 .PARAMETER OperationType
     The expected operation type stored in the checkpoint.
 .PARAMETER PlanId
     The expected plan identifier stored in the checkpoint.
+.PARAMETER FailClosed
+    Reject every invalid or missing checkpoint instead of returning fresh state.
 #>
+function ConvertFrom-ConsoleCheckpointTimestamp {
+    [CmdletBinding()]
+    [OutputType([System.DateTime])]
+    param([AllowNull()][object]$Value)
+
+if ($Value -is [datetime]) {
+    if ($Value.Kind -ne [DateTimeKind]::Utc) { throw 'Checkpoint timestamp is not UTC.' }
+    return $Value
+}
+if ($Value -is [System.DateTimeOffset]) { return $Value.UtcDateTime }
+
+$parsed = [datetime]::MinValue
+if (-not [datetime]::TryParse([string]$Value, [Globalization.CultureInfo]::InvariantCulture,
+    [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed) -or $parsed.Kind -ne [DateTimeKind]::Utc) {
+    throw 'Checkpoint timestamp is not a valid UTC value.'
+}
+return $parsed
+
+}
+
 function Get-ConsoleCheckpointState {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$CheckpointPath,
         [Parameter(Mandatory)][string]$OperationType,
-        [Parameter(Mandatory)][string]$PlanId
+        [Parameter(Mandatory)][string]$PlanId,
+        [switch]$FailClosed
     )
 
 $defaultState = New-ConsoleCheckpointState -OperationType $OperationType -PlanId $PlanId
-if (-not (Test-Path $CheckpointPath)) {
+if (-not (Test-Path -LiteralPath $CheckpointPath -PathType Leaf)) {
+    if ($FailClosed) { throw "Checkpoint file '$CheckpointPath' does not exist." }
     return $defaultState
 }
 
 try {
-    $content = Get-Content -Path $CheckpointPath -Raw -Encoding UTF8
+    $content = Get-Content -LiteralPath $CheckpointPath -Raw -Encoding UTF8 -ErrorAction Stop
     if ([string]::IsNullOrWhiteSpace($content)) {
+        if ($FailClosed) { throw 'Checkpoint file is empty.' }
         return $defaultState
     }
 
-    $loaded = $content | ConvertFrom-Json
+    $loaded = if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $content | ConvertFrom-Json -NoEnumerate -ErrorAction Stop
+    } else {
+        $content | ConvertFrom-Json -ErrorAction Stop
+    }
+    if ($FailClosed -and $loaded -is [array]) { throw 'Checkpoint root must be an object.' }
+    if ($loaded -is [array]) { $loaded = $loaded[0] }
     if (-not $loaded) {
+        if ($FailClosed) { throw 'Checkpoint file does not contain an object.' }
         return $defaultState
+    }
+
+    if ($FailClosed) {
+        if (-not $loaded.PSObject.Properties['SchemaVersion'] -or [string]$loaded.SchemaVersion -ne '1.1') {
+            throw 'Checkpoint SchemaVersion is missing or unsupported.'
+        }
+        if (-not $loaded.PSObject.Properties['OperationType'] -or
+            $loaded.OperationType -notin @('Install', 'Uninstall') -or $loaded.OperationType -ne $OperationType) {
+            throw "Checkpoint OperationType does not match requested '$OperationType'."
+        }
+        if (-not $loaded.PSObject.Properties['PlanId'] -or [string]::IsNullOrWhiteSpace([string]$loaded.PlanId)) {
+            throw 'Checkpoint PlanId is missing.'
+        }
+        if ($loaded.PlanId -ne $PlanId) {
+            throw "Checkpoint PlanId '$($loaded.PlanId)' does not match requested '$PlanId'."
+        }
+        if (-not $loaded.PSObject.Properties['UpdatedAtUtc']) {
+            throw 'Checkpoint UpdatedAtUtc is missing.'
+        }
+
+        $now = [datetime]::UtcNow
+        $updatedAt = ConvertFrom-ConsoleCheckpointTimestamp -Value $loaded.UpdatedAtUtc
+        if ($updatedAt -gt $now.AddMinutes(5)) {
+            throw 'Checkpoint UpdatedAtUtc is more than five minutes in the future.'
+        }
+        if ($updatedAt -lt $now.AddDays(-7)) {
+            throw 'Checkpoint UpdatedAtUtc is more than seven days old.'
+        }
+        if (-not $loaded.PSObject.Properties['Results'] -or $loaded.Results -isnot [array]) {
+            throw 'Checkpoint Results must be an array.'
+        }
+
+        $seenPackageIds = @{}
+        foreach ($entry in $loaded.Results) {
+            if (-not $entry -or -not $entry.PSObject.Properties['PackageId'] -or
+                -not (Test-ValidWinGetPackage -PackageId ([string]$entry.PackageId))) {
+                throw 'Checkpoint Results contains an invalid package ID.'
+            }
+            $packageId = [string]$entry.PackageId
+            if ($seenPackageIds.ContainsKey($packageId)) {
+                throw "Checkpoint Results contains duplicate package ID '$packageId'."
+            }
+            $seenPackageIds[$packageId] = $true
+            if (-not $entry.PSObject.Properties['Name'] -or [string]::IsNullOrWhiteSpace([string]$entry.Name) -or
+                -not $entry.PSObject.Properties['Success'] -or $entry.Success -isnot [bool] -or
+                -not $entry.PSObject.Properties['ExitCode'] -or
+                -not ($entry.ExitCode -is [int] -or $entry.ExitCode -is [long]) -or
+                -not $entry.PSObject.Properties['DurationMs'] -or
+                -not ($entry.DurationMs -is [int] -or $entry.DurationMs -is [long]) -or [double]$entry.DurationMs -lt 0 -or
+                -not $entry.PSObject.Properties['ErrorMessage'] -or $entry.ErrorMessage -isnot [string]) {
+                throw "Checkpoint result for '$packageId' has an invalid shape."
+            }
+            if ($entry.PSObject.Properties['Status']) {
+                if ([string]$entry.Status -notin @('Success', 'Failed') -or
+                    ([string]$entry.Status -eq 'Success') -ne [bool]$entry.Success) {
+                    throw "Checkpoint result for '$packageId' has an invalid status."
+                }
+            }
+            if ($entry.PSObject.Properties['UpdatedAtUtc']) {
+                $entryUpdatedAt = ConvertFrom-ConsoleCheckpointTimestamp -Value $entry.UpdatedAtUtc
+                if ($entryUpdatedAt -gt $now.AddMinutes(5)) {
+                    throw "Checkpoint result for '$packageId' has a future UpdatedAtUtc."
+                }
+            }
+        }
+
+        return [PSCustomObject]@{
+            SchemaVersion = '1.1'
+            OperationType = $OperationType
+            PlanId        = $PlanId
+            UpdatedAtUtc  = $updatedAt.ToString('o')
+            Results       = @($loaded.Results)
+        }
     }
 
     if ($loaded.PSObject.Properties['OperationType'] -and $loaded.OperationType -ne $OperationType) {
@@ -144,14 +244,7 @@ try {
     }
 
     if ($loaded.PlanId -ne $PlanId) {
-        # The resolved plan fingerprint legitimately changes between runs of a DYNAMIC selector --
-        # e.g. -ConsoleUpdatesOnly: after a partial apply, fewer packages still have updates, so the
-        # recomputed target set (and thus the PlanId) shrinks. A strict mismatch used to abort the
-        # entire resume (throw -> whole run returns $false), making resume impossible for exactly the
-        # workflow it exists for. Fall back to a FRESH checkpoint instead: per-package eligibility is
-        # recomputed against live state, so already-completed packages are no longer eligible and are
-        # skipped -- resume still does the right thing, with no double-apply (I2).
-        Write-LogMessage "Checkpoint plan '$($loaded.PlanId)' does not match requested plan '$PlanId'; starting a fresh checkpoint (already-completed items are skipped by eligibility recomputation)." -Level Warning
+        Write-LogMessage "Checkpoint plan '$($loaded.PlanId)' does not match requested plan '$PlanId'; starting a fresh checkpoint." -Level Warning
         return $defaultState
     }
 
@@ -169,20 +262,30 @@ try {
 
     return $state
 }
-catch [System.ArgumentException] {
-    # JSON parse failure or data format error -- treat as corrupt checkpoint
-    Write-LogMessage "Corrupt checkpoint file '$CheckpointPath' -- starting fresh: $($_.Exception.Message)" -Level Warning
-    return $defaultState
-}
 catch {
-    # Operational errors (wrong plan, wrong operation type) should still throw
     $msg = $_.Exception.Message
+    if ($FailClosed) {
+        throw "Failed to load checkpoint state '$CheckpointPath': $msg"
+    }
     if ($msg -match 'Conversion from JSON|ConvertFrom-Json|Unexpected character|JSON') {
         Write-LogMessage "Corrupt checkpoint file '$CheckpointPath' -- starting fresh: $msg" -Level Warning
         return $defaultState
     }
     throw "Failed to load checkpoint state '$CheckpointPath': $msg"
 }
+
+}
+
+function Test-ConsoleCheckpointResultFresh {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param([Parameter(Mandatory)]$Result)
+
+if (-not $Result -or -not $Result.PSObject.Properties['UpdatedAtUtc']) { return $false }
+try { $updatedAt = ConvertFrom-ConsoleCheckpointTimestamp -Value $Result.UpdatedAtUtc }
+catch { return $false }
+$now = [datetime]::UtcNow
+return ($updatedAt -le $now.AddMinutes(5) -and $updatedAt -ge $now.AddDays(-7))
 
 }
 
@@ -208,11 +311,12 @@ try {
     $CheckpointState.UpdatedAtUtc = [datetime]::UtcNow.ToString('o')
     $json = $CheckpointState | ConvertTo-Json -Depth 8
     $tempPath = "$CheckpointPath.tmp"
-    Set-Content -Path $tempPath -Value $json -Encoding UTF8
-    Move-Item $tempPath $CheckpointPath -Force
+    Write-Utf8NoBomFile -Path $tempPath -Content $json
+    Move-Item -LiteralPath $tempPath -Destination $CheckpointPath -Force -ErrorAction Stop
 }
 catch {
     Write-LogMessage "Failed to write checkpoint file '$CheckpointPath': $($_.Exception.Message)" -Level Warning
+    throw
 }
 
 }
@@ -228,8 +332,8 @@ function Remove-ConsoleCheckpointState {
     param([Parameter(Mandatory)][string]$CheckpointPath)
 
 try {
-    if (Test-Path $CheckpointPath) {
-        Remove-Item -Path $CheckpointPath -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $CheckpointPath) {
+        Remove-Item -LiteralPath $CheckpointPath -Force -ErrorAction SilentlyContinue
     }
 }
 catch {
@@ -290,7 +394,7 @@ $errors = [System.Collections.Generic.List[string]]::new()
 
 try {
     $resolvedInputPath = [System.IO.Path]::GetFullPath($InputFilePath)
-    if (-not (Test-Path $resolvedInputPath)) {
+    if (-not (Test-Path -LiteralPath $resolvedInputPath -PathType Leaf)) {
         $errors.Add("JSON input file not found: $resolvedInputPath")
         return [PSCustomObject]@{
             Applications     = @()
@@ -308,7 +412,7 @@ try {
         }
     }
 
-    $jsonContent = Get-Content -Path $resolvedInputPath -Raw -Encoding UTF8
+    $jsonContent = Get-Content -LiteralPath $resolvedInputPath -Raw -Encoding UTF8
     $validation = Test-JsonValidity -JsonContent $jsonContent
     if (-not $validation.IsValid) {
         $errors.Add("Invalid JSON list file: $($validation.Error)")
@@ -319,12 +423,18 @@ try {
         }
     }
 
-    $parsedJson = $jsonContent | ConvertFrom-Json
+    $parsedJson = if ($PSVersionTable.PSVersion.Major -ge 6) {
+        $jsonContent | ConvertFrom-Json -NoEnumerate
+    } else {
+        $jsonContent | ConvertFrom-Json
+    }
     $jsonApps = @()
     if ($parsedJson -is [array]) {
         $jsonApps = @($parsedJson)
     } elseif ($parsedJson.PSObject.Properties['Applications']) {
         $jsonApps = @($parsedJson.Applications)
+    } elseif ($parsedJson.PSObject.Properties['PackageId']) {
+        $jsonApps = @($parsedJson)
     }
 
     foreach ($jsonApp in $jsonApps) {
@@ -430,8 +540,10 @@ function Get-ConsoleTargetApplications {
 
 $candidates = @{}
 $unresolvedPackageIds = [System.Collections.Generic.List[string]]::new()
+$errors = [System.Collections.Generic.List[string]]::new()
 $warnings = [System.Collections.Generic.List[string]]::new()
 $selectionHints = [System.Collections.Generic.List[string]]::new()
+$hasNarrowSelector = $false
 
 $addCandidate = {
     param([ApplicationInfo]$App)
@@ -455,9 +567,10 @@ $addCandidate = {
 }
 
 if (-not [string]::IsNullOrWhiteSpace($InputJsonPath)) {
+    $hasNarrowSelector = $true
     $fromJson = Get-ConsoleApplicationsFromJson -InputFilePath $InputJsonPath
     foreach ($errorText in $fromJson.Errors) {
-        $warnings.Add($errorText)
+        $errors.Add($errorText)
     }
     foreach ($app in $fromJson.Applications) {
         & $addCandidate -App $app
@@ -469,12 +582,18 @@ if (-not [string]::IsNullOrWhiteSpace($InputJsonPath)) {
 }
 
 if ($PackageIds -and $PackageIds.Count -gt 0) {
+    $hasNarrowSelector = $true
     foreach ($rawPackageId in $PackageIds) {
         if ([string]::IsNullOrWhiteSpace($rawPackageId)) {
+            $errors.Add('Package ID cannot be empty or whitespace.')
             continue
         }
 
         $packageId = $rawPackageId.Trim()
+        if ($packageId.StartsWith('-') -or -not (Test-ValidWinGetPackage -PackageId $packageId)) {
+            $errors.Add("Invalid package ID '$packageId'.")
+            continue
+        }
         if ($Script:State.AllApplications.ContainsKey($packageId)) {
             & $addCandidate -App $Script:State.AllApplications[$packageId]
             continue
@@ -482,6 +601,10 @@ if ($PackageIds -and $PackageIds.Count -gt 0) {
 
         if ($OperationType -eq "Install") {
             $searchResults = Search-WinGetApplications -SearchTerm $packageId
+            if ($null -eq $searchResults) {
+                $errors.Add("Search failed while resolving package ID '$packageId'.")
+                continue
+            }
             $exactMatch = $searchResults | Where-Object { $_.PackageId -eq $packageId } | Select-Object -First 1
             if ($exactMatch) {
                 & $addCandidate -App $exactMatch
@@ -495,17 +618,38 @@ if ($PackageIds -and $PackageIds.Count -gt 0) {
 }
 
 if (-not [string]::IsNullOrWhiteSpace($SearchTerm)) {
+    $hasNarrowSelector = $true
     $searchResults = Search-WinGetApplications -SearchTerm $SearchTerm
-    foreach ($searchApp in $searchResults) {
-        & $addCandidate -App $searchApp
+    if ($null -eq $searchResults) {
+        $errors.Add("Search failed for console search term '$SearchTerm'.")
+    } else {
+        foreach ($searchApp in $searchResults) {
+            & $addCandidate -App $searchApp
+        }
     }
     $selectionHints.Add("search")
 }
 
 if ($UpdatesOnly) {
-    $updateApps = @($Script:State.AllApplications.Values | Where-Object { $_.HasUpdate })
-    foreach ($updateApp in $updateApps) {
-        & $addCandidate -App $updateApp
+    if ($hasNarrowSelector) {
+        $filtered = @{}
+        foreach ($key in @($candidates.Keys)) {
+            $candidate = $candidates[$key]
+            $desiredMismatch = $candidate.IsInstalled -and
+                -not [string]::IsNullOrWhiteSpace($candidate.DesiredVersion) -and
+                $candidate.DesiredVersion.Trim() -ne $candidate.CurrentVersion
+            if ($candidate.HasUpdate -or $desiredMismatch) {
+                $filtered[$key] = $candidate
+            }
+        }
+        $candidates = $filtered
+    } else {
+        $updateApps = @($Script:State.AllApplications.Values | Where-Object {
+            $_.HasUpdate -or ($_.IsInstalled -and -not [string]::IsNullOrWhiteSpace($_.DesiredVersion) -and $_.DesiredVersion.Trim() -ne $_.CurrentVersion)
+        })
+        foreach ($updateApp in $updateApps) {
+            & $addCandidate -App $updateApp
+        }
     }
     $selectionHints.Add("updates-only")
 }
@@ -519,6 +663,7 @@ $sortedCandidates = @($candidates.Values | Sort-Object Name, PackageId)
 return [PSCustomObject]@{
     Applications       = $sortedCandidates
     UnresolvedPackageIds = @($unresolvedPackageIds | Sort-Object -Unique)
+    Errors              = @($errors)
     Warnings           = @($warnings)
     SelectionHints     = @($selectionHints)
     Ring               = "All"
@@ -573,8 +718,12 @@ function Get-ConsoleRingPercent {
         [int]$RingPercentOverride = 0
     )
 
+if ($RingPercentOverride -lt 0 -or $RingPercentOverride -gt 100) {
+    throw "Ring percentage override must be in 0..100 (0 means unset)."
+}
+
 if ($RingPercentOverride -gt 0) {
-    return [Math]::Min([Math]::Max($RingPercentOverride, 1), 100)
+    return $RingPercentOverride
 }
 
 switch ($Ring) {
@@ -634,7 +783,13 @@ function Select-ConsoleDeploymentRing {
         [int]$RingPercentOverride = 0
     )
 
+if ($RingPercentOverride -lt 0 -or $RingPercentOverride -gt 100) {
+    throw "Ring percentage override must be in 0..100 (0 means unset)."
+}
 if ($Ring -eq "All") {
+    if ($RingPercentOverride -ne 0) {
+        throw 'A nonzero ring percentage override cannot be combined with Ring All.'
+    }
     return $TargetSet
 }
 
@@ -656,6 +811,7 @@ foreach ($app in $TargetSet.Applications) {
 return [PSCustomObject]@{
     Applications       = $selected.ToArray()
     UnresolvedPackageIds = @($TargetSet.UnresolvedPackageIds)
+    Errors              = @($TargetSet.Errors)
     Warnings           = @($TargetSet.Warnings)
     SelectionHints     = @($TargetSet.SelectionHints + "ring-$($Ring.ToLowerInvariant())")
     Ring               = $Ring
@@ -697,18 +853,39 @@ foreach ($missingPackageId in @($TargetSet.UnresolvedPackageIds | Sort-Object)) 
     $lines.Add("unresolved=$missingPackageId")
 }
 
+$normalizeFingerprintValue = {
+    param($Value)
+    $text = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($text)) { return '' }
+    return $text.Trim().ToLowerInvariant()
+}
+
 foreach ($app in @($TargetSet.Applications | Sort-Object PackageId, Name)) {
-    $desiredVersion = ""
-    if (-not [string]::IsNullOrWhiteSpace($app.DesiredVersion)) {
-        $desiredVersion = $app.DesiredVersion.Trim().ToLowerInvariant()
+    $packageId = ([string]$app.PackageId).Trim().ToLowerInvariant()
+    $registryPinVersion = ''
+    if ($Script:State -and $Script:State.PinRegistry) {
+        foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
+            if ([string]$pinKey -eq [string]$app.PackageId) {
+                $registryPinVersion = & $normalizeFingerprintValue $Script:State.PinRegistry[$pinKey]
+                break
+            }
+        }
     }
 
-    $source = ""
-    if (-not [string]::IsNullOrWhiteSpace($app.Source)) {
-        $source = $app.Source.Trim().ToLowerInvariant()
+    # A checkpoint success is only valid for the same live package state and effective pin.
+    # JSON framing avoids delimiter collisions between free-form versions and source values.
+    $appFingerprint = [ordered]@{
+        packageId          = $packageId
+        desiredVersion     = & $normalizeFingerprintValue $app.DesiredVersion
+        pinnedVersion      = & $normalizeFingerprintValue $app.PinnedVersion
+        source             = & $normalizeFingerprintValue $app.Source
+        isInstalled        = [bool]$app.IsInstalled
+        currentVersion     = & $normalizeFingerprintValue $app.CurrentVersion
+        hasUpdate          = [bool]$app.HasUpdate
+        availableVersion   = & $normalizeFingerprintValue $app.AvailableVersion
+        registryPinVersion = $registryPinVersion
     }
-
-    $lines.Add("app=$($app.PackageId.ToLowerInvariant())|$desiredVersion|$source")
+    $lines.Add(($appFingerprint | ConvertTo-Json -Compress))
 }
 
 $materialized = $lines -join "`n"
@@ -758,6 +935,10 @@ foreach ($app in $TargetSet.Applications) {
         } elseif ($app.HasUpdate) {
             $isEligible = $true
             $reason = "UpdateAvailable"
+        } elseif (-not [string]::IsNullOrWhiteSpace($app.DesiredVersion) -and
+            $app.DesiredVersion.Trim() -ne $app.CurrentVersion) {
+            $isEligible = $true
+            $reason = "DesiredVersionMismatch"
         } else {
             $reason = "AlreadyInstalledAndCurrent"
         }
@@ -788,14 +969,22 @@ foreach ($app in $TargetSet.Applications) {
     }) | Out-Null
 }
 
+$resolutionErrors = [System.Collections.Generic.List[string]]::new()
+foreach ($errorText in @($TargetSet.Errors)) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$errorText)) { $resolutionErrors.Add([string]$errorText) }
+}
+foreach ($packageId in @($TargetSet.UnresolvedPackageIds)) {
+    $resolutionErrors.Add("Unresolved package ID: $packageId")
+}
+
 $preflightRaw = [PSCustomObject]@{
     OperationType       = $OperationType
     ApplicationCount    = $eligibleApps.Count
-    Passed              = $true
+    Passed              = ($resolutionErrors.Count -eq 0)
     RequiresElevation   = $false
     IsElevated          = Test-IsElevatedSession
-    Errors              = @()
-    Warnings            = @()
+    Errors              = $resolutionErrors.ToArray()
+    Warnings            = @($TargetSet.Warnings)
     SourceViolations    = @()
     AllowlistViolations = @()
     PinnedVersionViolations = @()
@@ -803,6 +992,11 @@ $preflightRaw = [PSCustomObject]@{
 
 if ($eligibleApps.Count -gt 0) {
     $preflightRaw = Test-DeploymentPreflight -Applications $eligibleApps.ToArray() -OperationType $OperationType
+    $preflightErrors = @($preflightRaw.Errors) + @($resolutionErrors)
+    $preflightWarnings = @($preflightRaw.Warnings) + @($TargetSet.Warnings)
+    $preflightRaw.Errors = $preflightErrors
+    $preflightRaw.Warnings = $preflightWarnings
+    $preflightRaw.Passed = ($preflightErrors.Count -eq 0)
 }
 
 $planFingerprint = Get-ConsolePlanFingerprint -OperationType $OperationType -TargetSet $TargetSet
@@ -909,6 +1103,11 @@ if ($Plan.UnresolvedPackageIds.Count -gt 0) {
     }
 }
 
+if ($Plan.Warnings.Count -gt 0) {
+    Write-Information "`nPlan Warnings:" -InformationAction Continue
+    $Plan.Warnings | ForEach-Object { Write-Information "  - $_" -InformationAction Continue }
+}
+
 if ($Plan.Preflight.WarningCount -gt 0) {
     Write-Information "`nPreflight Warnings:" -InformationAction Continue
     $Plan.Preflight.Warnings | ForEach-Object { Write-Information "  - $_" -InformationAction Continue }
@@ -948,7 +1147,98 @@ if ($previewItems.Count -gt 0) {
 .PARAMETER ResumeFromCheckpoint
     Switch to resume from an existing checkpoint.
 #>
+function Get-ConsoleApplyMutexName {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param([Parameter(Mandatory)][string]$CheckpointPath)
+
+$canonicalPath = [System.IO.Path]::GetFullPath($CheckpointPath).ToUpperInvariant()
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $hash = [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($canonicalPath))).Replace('-', '')
+}
+finally {
+    $sha.Dispose()
+}
+return "Local\WinGetAppManager_ConsoleApply_$hash"
+
+}
+
+function Stop-ConsoleParallelApplyResources {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[object]]$Jobs,
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$ProbeTickets
+    )
+
+    # Invoke-ConsoleApplyPlan still owns the apply mutex while this runs. Reap every launched
+    # job before resolving admissions so a sibling cannot outlive the serialized apply scope.
+    foreach ($job in @($Jobs)) {
+        if ($null -eq $job) { continue }
+        try {
+            if ($job.State -in @('NotStarted', 'Running')) {
+                Stop-Job -Id $job.Id -ErrorAction Stop
+            }
+        }
+        catch { Write-Debug "Could not stop parallel apply job $($job.Id): $($_.Exception.Message)" }
+        try {
+            Wait-Job -Id $job.Id -ErrorAction Stop | Out-Null
+        }
+        catch { Write-Debug "Could not await parallel apply job $($job.Id): $($_.Exception.Message)" }
+        try {
+            Remove-Job -Id $job.Id -Force -ErrorAction Stop
+        }
+        catch { Write-Debug "Could not remove parallel apply job $($job.Id): $($_.Exception.Message)" }
+    }
+
+    # Normal completion already resolves its ticket through Register-CircuitBreaker*. Check
+    # the live registry here so cleanup never resolves the same outstanding ticket twice.
+    $tickets = Get-CircuitBreakerProbeTickets
+    foreach ($ticket in @($ProbeTickets | Select-Object -Unique)) {
+        if ([string]::IsNullOrWhiteSpace($ticket) -or -not $tickets.Contains($ticket)) { continue }
+        try {
+            [void](Resolve-CircuitBreakerProbeTicket -ProbeTicket $ticket)
+        }
+        catch { Write-Debug "Could not resolve parallel apply probe ticket: $($_.Exception.Message)" }
+    }
+}
+
 function Invoke-ConsoleApplyPlan {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$PlanBundle,
+        [string]$CheckpointPath,
+        [switch]$ResumeFromCheckpoint
+    )
+
+$resolvedCheckpointPath = Resolve-ConsoleCheckpointPath -RequestedPath $CheckpointPath
+$mutex = [System.Threading.Mutex]::new($false, (Get-ConsoleApplyMutexName -CheckpointPath $resolvedCheckpointPath))
+$mutexAcquired = $false
+try {
+    try {
+        $mutexAcquired = $mutex.WaitOne(0)
+    }
+    catch [System.Threading.AbandonedMutexException] {
+        $mutexAcquired = $true
+    }
+    if (-not $mutexAcquired) {
+        throw "Another console apply is already using checkpoint '$resolvedCheckpointPath' (named mutex)."
+    }
+
+    return Invoke-ConsoleApplyPlanCore -PlanBundle $PlanBundle -CheckpointPath $resolvedCheckpointPath -ResumeFromCheckpoint:$ResumeFromCheckpoint
+}
+finally {
+    try {
+        if ($mutexAcquired) { $mutex.ReleaseMutex() }
+    }
+    finally {
+        $mutex.Dispose()
+    }
+}
+
+}
+
+function Invoke-ConsoleApplyPlanCore {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$PlanBundle,
@@ -979,12 +1269,12 @@ if (Get-Command -Name Start-OperationContext -ErrorAction SilentlyContinue) {
 $checkpointState = New-ConsoleCheckpointState -OperationType $operationType -PlanId $plan.PlanId
 $successfulCheckpointPackages = @{}
 
-if ($ResumeFromCheckpoint -and (Test-Path $resolvedCheckpointPath)) {
-    $checkpointState = Get-ConsoleCheckpointState -CheckpointPath $resolvedCheckpointPath -OperationType $operationType -PlanId $plan.PlanId
+if ($ResumeFromCheckpoint) {
+    $checkpointState = Get-ConsoleCheckpointState -CheckpointPath $resolvedCheckpointPath -OperationType $operationType -PlanId $plan.PlanId -FailClosed
     $resumedFromCheckpoint = $true
 
     foreach ($checkpointResult in @($checkpointState.Results)) {
-        if ($checkpointResult.Success -eq $true) {
+        if ($checkpointResult.Success -eq $true -and (Test-ConsoleCheckpointResultFresh -Result $checkpointResult)) {
             $successfulCheckpointPackages[$checkpointResult.PackageId] = $true
         }
     }
@@ -1026,12 +1316,30 @@ if ($appsToExecute.Count -gt 0) {
     $runPreflight = Test-DeploymentPreflight -Applications $appsToExecute.ToArray() -OperationType $operationType
 }
 
-if ($appsToExecute.Count -gt 0) {
-    if (-not (Confirm-DeploymentPreflight -PreflightResult $runPreflight -NonInteractive -ForceWarnings:$ConsoleForce)) {
-        $blockedByPreflight = $true
+$planErrors = [System.Collections.Generic.List[string]]::new()
+foreach ($errorText in @($plan.Preflight.Errors)) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$errorText)) { $planErrors.Add([string]$errorText) }
+}
+foreach ($packageId in @($plan.UnresolvedPackageIds)) {
+    $planErrors.Add("Unresolved package ID: $packageId")
+}
+if ($plan.Preflight -and -not $plan.Preflight.Passed -and $planErrors.Count -eq 0) {
+    $planErrors.Add('Deployment plan preflight failed.')
+}
+if ($planErrors.Count -gt 0) {
+    $blockedByPreflight = $true
+    $runPreflight.Errors = @($runPreflight.Errors) + @($planErrors)
+    $runPreflight.Passed = $false
+}
+
+if (-not $blockedByPreflight) {
+    if ($appsToExecute.Count -gt 0) {
+        if (-not (Confirm-DeploymentPreflight -PreflightResult $runPreflight -NonInteractive -ForceWarnings:$ConsoleForce)) {
+            $blockedByPreflight = $true
+        }
+    } else {
+        Write-LogMessage "Apply requested, but no eligible applications were found in the plan." -Level Info
     }
-} else {
-    Write-LogMessage "Apply requested, but no eligible applications were found in the plan." -Level Info
 }
 
 if (-not $blockedByPreflight) {
@@ -1087,6 +1395,8 @@ if (-not $blockedByPreflight) {
                 ExitCode     = $result.ExitCode
                 DurationMs   = $opStopwatch.ElapsedMilliseconds
                 ErrorMessage = $result.ErrorMessage
+                Status        = if ($didSucceed) { 'Success' } else { 'Failed' }
+                UpdatedAtUtc  = [datetime]::UtcNow.ToString('o')
             }
 
             $previousCheckpointResults = @($checkpointState.Results | Where-Object { $_.PackageId -ne $app.PackageId })
@@ -1105,13 +1415,16 @@ if (-not $blockedByPreflight) {
         }
     } elseif ($appsToExecute.Count -gt 0) {
         Write-LogMessage "Executing apply with parallelism $parallelism." -Level Info
+        $parallelJobs = [System.Collections.Generic.List[object]]::new()
+        $parallelProbeTickets = [System.Collections.Generic.List[string]]::new()
+        try {
         $pending = [System.Collections.Generic.Queue[ApplicationInfo]]::new()
         foreach ($app in $appsToExecute) {
             $pending.Enqueue($app)
         }
 
         $jobScript = {
-            param($ExePath, $ArgString, $TimeoutSeconds, $Name, $PackageId)
+            param($ExePath, $ArgString, $TimeoutSeconds, $Name, $PackageId, $ProbeTicket)
 
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
             try {
@@ -1137,15 +1450,19 @@ if (-not $blockedByPreflight) {
                         try { Start-Process -FilePath 'taskkill.exe' -ArgumentList @('/PID', "$($proc.Id)", '/T', '/F') -NoNewWindow -Wait -ErrorAction Stop | Out-Null }
                         catch { try { $proc.Kill() } catch { $null = $_ } }
                         $sw.Stop()
-                        return @{ Name = $Name; PackageId = $PackageId; Success = $false; ExitCode = -1; DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = "Timed out after $TimeoutSeconds second(s)." }
+                        return @{ Name = $Name; PackageId = $PackageId; Success = $false; ExitCode = -1; DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = "Timed out after $TimeoutSeconds second(s)."; ProbeTicket = $ProbeTicket }
                     }
 
                     [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 5000)
                     $stdout = ""
                     $stderr = ""
                     $streamErrors = [System.Collections.Generic.List[string]]::new()
-                    try { $stdout = $stdoutTask.GetAwaiter().GetResult() } catch { $streamErrors.Add("stdout read failed: $($_.Exception.Message)") }
-                    try { $stderr = $stderrTask.GetAwaiter().GetResult() } catch { $streamErrors.Add("stderr read failed: $($_.Exception.Message)") }
+                    if ($stdoutTask.IsCompleted -and -not $stdoutTask.IsFaulted -and -not $stdoutTask.IsCanceled) {
+                        $stdout = $stdoutTask.Result
+                    }
+                    if ($stderrTask.IsCompleted -and -not $stderrTask.IsFaulted -and -not $stderrTask.IsCanceled) {
+                        $stderr = $stderrTask.Result
+                    }
 
                     $sw.Stop()
                     $exitCode = $proc.ExitCode
@@ -1164,7 +1481,7 @@ if (-not $blockedByPreflight) {
                         }
                     }
 
-                    return @{ Name = $Name; PackageId = $PackageId; Success = ($exitCode -eq 0); ExitCode = $exitCode; DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = $errorMessage }
+                    return @{ Name = $Name; PackageId = $PackageId; Success = ($exitCode -eq 0); ExitCode = $exitCode; DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = $errorMessage; ProbeTicket = $ProbeTicket }
                 }
                 finally {
                     # Resource leak fix: Dispose process to release handles
@@ -1173,7 +1490,7 @@ if (-not $blockedByPreflight) {
             }
             catch {
                 $sw.Stop()
-                return @{ Name = $Name; PackageId = $PackageId; Success = $false; ExitCode = -1; DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = $_.Exception.Message }
+                return @{ Name = $Name; PackageId = $PackageId; Success = $false; ExitCode = -1; DurationMs = $sw.ElapsedMilliseconds; ErrorMessage = $_.Exception.Message; ProbeTicket = $ProbeTicket }
             }
         }
 
@@ -1182,10 +1499,18 @@ if (-not $blockedByPreflight) {
             throw "WinGet executable not found in PATH. Cannot execute parallel apply."
         }
         $installTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 300
+        $appsByPackageId = @{}
+        $remainingRetries = @{}
+        foreach ($app in $appsToExecute) {
+            $appsByPackageId[$app.PackageId] = $app
+            $remainingRetries[$app.PackageId] = 1
+        }
         $batchIndex = 0
         while ($pending.Count -gt 0) {
             $batchIndex++
             $activeJobs = [System.Collections.Generic.List[object]]::new()
+            $jobApplications = @{}
+            $jobProbeTickets = @{}
             $batchSize = [Math]::Min($parallelism, $pending.Count)
 
             for ($i = 0; $i -lt $batchSize; $i++) {
@@ -1194,17 +1519,90 @@ if (-not $blockedByPreflight) {
                 $finalArgs = Get-WinGetArguments -BaseArgs $operationArgs -CommandName $operationType.ToLowerInvariant()
                 $argString = ConvertTo-WinGetArgumentString -Arguments $finalArgs
 
+                $admission = Test-CircuitBreaker
+                if (-not $admission.CanExecute) {
+                    $failureCount++
+                    $message = "Circuit breaker is $($admission.State); $operationType was not started for $($app.PackageId)."
+                    Write-LogMessage $message -Level Error
+                    $results.Add([PSCustomObject]@{
+                        Name = $app.Name; PackageId = $app.PackageId; Success = $false; ExitCode = -1
+                        DurationMs = 0; ErrorMessage = $message; SkippedFromCheckpoint = $false
+                    }) | Out-Null
+                    continue
+                }
+
+                $probeTicket = [string]$admission.ProbeTicket
+                if (-not [string]::IsNullOrWhiteSpace($probeTicket)) {
+                    $parallelProbeTickets.Add($probeTicket)
+                }
                 Write-LogMessage "[batch $batchIndex] Queueing $operationType for $($app.PackageId)." -Level Info
-                $job = Start-Job -ScriptBlock $jobScript -ArgumentList $wingetPath, $argString, $installTimeout, $app.Name, $app.PackageId
+                if (Get-Command -Name Add-ObservabilityMetric -ErrorAction SilentlyContinue) {
+                    Add-ObservabilityMetric -MetricName 'CommandsExecuted'
+                }
+                $job = Start-Job -ScriptBlock $jobScript -ArgumentList $wingetPath, $argString, $installTimeout, $app.Name, $app.PackageId, $probeTicket
+                $parallelJobs.Add($job)
                 $activeJobs.Add($job) | Out-Null
+                $jobApplications[$job.Id] = $app
+                $jobProbeTickets[$job.Id] = $probeTicket
             }
 
             foreach ($job in $activeJobs) {
-                Wait-Job -Id $job.Id | Out-Null
-                $result = Receive-Job -Id $job.Id
+                $app = $jobApplications[$job.Id]
+                $jobCompleted = Wait-Job -Id $job.Id -Timeout ($installTimeout + 5)
+                if ($jobCompleted) {
+                    $received = @(Receive-Job -Id $job.Id)
+                    $result = $received | Where-Object {
+                        $_ -and (($_ -is [System.Collections.IDictionary] -and $_.Contains('PackageId')) -or $_.PSObject.Properties['PackageId'])
+                    } | Select-Object -Last 1
+                }
+                else {
+                    Stop-Job -Id $job.Id -ErrorAction SilentlyContinue
+                    $result = @{
+                        Name = $app.Name
+                        PackageId = $app.PackageId
+                        Success = $false
+                        ExitCode = -1
+                        DurationMs = ($installTimeout + 5) * 1000
+                        ErrorMessage = "Timed out after $installTimeout second(s)."
+                        Retryable = $false
+                    }
+                }
                 Remove-Job -Id $job.Id -Force -ErrorAction SilentlyContinue
+                if (-not $result) {
+                    $result = @{
+                        Name = $app.Name
+                        PackageId = $app.PackageId
+                        Success = $false
+                        ExitCode = -1
+                        DurationMs = 0
+                        ErrorMessage = 'Parallel job returned no result.'
+                    }
+                }
 
+                $probeTicket = [string]$jobProbeTickets[$job.Id]
                 $didSucceed = [bool]$result.Success
+                if ($didSucceed) {
+                    Register-CircuitBreakerSuccess -ProbeTicket $probeTicket
+                }
+                elseif (Test-WinGetServiceFailure -ExitCode $result.ExitCode -ErrorMessage $result.ErrorMessage) {
+                    Register-CircuitBreakerFailure -Context "WinGetExitCode_$($result.ExitCode)" -ProbeTicket $probeTicket
+                }
+                else {
+                    Register-CircuitBreakerSuccess -ProbeTicket $probeTicket
+                }
+                $parallelJobs.Remove($job) | Out-Null
+
+                if (-not $didSucceed) {
+                    $packageId = [string]$result.PackageId
+                    $isTransient = Test-TransientWinGetFailure -ExitCode $result.ExitCode -ErrorMessage $result.ErrorMessage
+                    if ($isTransient -and $result.Retryable -ne $false -and $remainingRetries[$packageId] -gt 0) {
+                        $remainingRetries[$packageId]--
+                        Write-LogMessage "$operationType failed transiently for $packageId; retrying." -Level Warning
+                        Start-Sleep -Seconds 2
+                        $pending.Enqueue($appsByPackageId[$packageId])
+                        continue
+                    }
+                }
                 if ($didSucceed) {
                     $successCount++
                     Write-LogMessage "$operationType succeeded for $($result.PackageId)." -Level Success
@@ -1236,6 +1634,8 @@ if (-not $blockedByPreflight) {
                     ExitCode     = $result.ExitCode
                     DurationMs   = $result.DurationMs
                     ErrorMessage = $result.ErrorMessage
+                    Status        = if ($didSucceed) { 'Success' } else { 'Failed' }
+                    UpdatedAtUtc  = [datetime]::UtcNow.ToString('o')
                 }
 
                 $previousCheckpointResults = @($checkpointState.Results | Where-Object { $_.PackageId -ne $result.PackageId })
@@ -1253,6 +1653,11 @@ if (-not $blockedByPreflight) {
                 }) | Out-Null
             }
         }
+        }
+        catch {
+            Stop-ConsoleParallelApplyResources -Jobs $parallelJobs -ProbeTickets $parallelProbeTickets
+            throw
+        }
     }
 
     if ($appsToExecute.Count -gt 0) {
@@ -1260,12 +1665,14 @@ if (-not $blockedByPreflight) {
     }
 }
 
-if (-not $blockedByPreflight -and $failureCount -eq 0) {
+$applySucceeded = (-not $blockedByPreflight -and $failureCount -eq 0 -and ($attemptedCount -gt 0 -or $skippedFromCheckpointCount -gt 0))
+
+if ($applySucceeded) {
     Remove-ConsoleCheckpointState -CheckpointPath $resolvedCheckpointPath
 }
 
 if ($operationContext -and (Get-Command -Name Complete-OperationContext -ErrorAction SilentlyContinue)) {
-    Complete-OperationContext -Context $operationContext -Success:(-not $blockedByPreflight -and $failureCount -eq 0) -Metadata @{ Attempted = $attemptedCount; Succeeded = $successCount; Failed = $failureCount }
+    Complete-OperationContext -Context $operationContext -Success:$applySucceeded -Metadata @{ Attempted = $attemptedCount; Succeeded = $successCount; Failed = $failureCount }
 }
 
 $completedAt = [datetime]::UtcNow
@@ -1284,11 +1691,16 @@ return [PSCustomObject]@{
     Parallelism          = $parallelism
     SuccessCount         = $successCount
     FailureCount         = $failureCount
+    Success              = $applySucceeded
     BlockedByPreflight   = $blockedByPreflight
     ResumedFromCheckpoint = $resumedFromCheckpoint
     CheckpointPath       = $resolvedCheckpointPath
     SkippedFromCheckpointCount = $skippedFromCheckpointCount
     UnresolvedPackageIds = @($plan.UnresolvedPackageIds)
+    Ring                 = $plan.Ring
+    RingPercent          = $plan.RingPercent
+    RingExcluded         = @($plan.RingExcluded)
+    SelectionHints       = @($plan.SelectionHints)
     Preflight            = ConvertTo-PreflightSummary -PreflightResult $runPreflight
     Results              = $results.ToArray()
 }
@@ -1319,7 +1731,7 @@ function Export-ConsoleArtifact {
 try {
     $resolvedPath = Resolve-ConsoleArtifactPath -RequestedPath $OutputPath -ArtifactName $ArtifactName
     $json = $Artifact | ConvertTo-Json -Depth 10
-    Set-Content -Path $resolvedPath -Value $json -Encoding UTF8
+    Write-Utf8NoBomFile -Path $resolvedPath -Content $json
     Write-LogMessage "Wrote $ArtifactName artifact to: $resolvedPath" -Level Success
     return $resolvedPath
 }
@@ -1472,8 +1884,8 @@ try {
 
     if (-not [string]::IsNullOrWhiteSpace($outputDirectory)) {
         $outputDirectory = Test-SafePathPolicy -Path $outputDirectory -AllowDirectory -AllowNonExisting
-        if (-not (Test-Path $outputDirectory)) {
-            $null = New-Item -Path $outputDirectory -ItemType Directory -Force
+        if (-not (Test-Path -LiteralPath $outputDirectory -PathType Container)) {
+            $null = [System.IO.Directory]::CreateDirectory($outputDirectory)
         }
     }
 
@@ -1511,8 +1923,8 @@ function Test-ConsoleRequiredValue {
         [Parameter(Mandatory)][string]$Description
     )
 
-if ([string]::IsNullOrWhiteSpace($Value)) {
-    Write-LogMessage "$Description is required for this console action." -Level Error
+if (-not (Test-WinGetOptionValue -Value $Value -Description $Description)) {
+    Write-LogMessage "$Description must be non-empty and cannot begin with a dash or contain unsafe characters." -Level Error
     return $false
 }
 
@@ -1564,7 +1976,7 @@ try {
 
     switch ($subAction) {
         'List' {
-            $sources = @(Get-WinGetSources)
+            $sources = @(Get-WinGetSources -ThrowOnError)
             Write-ConsoleToolOutput -Title 'WinGet Sources' -Data $sources
             return $true
         }
@@ -1609,6 +2021,8 @@ try {
             return (Edit-WinGetSource @editParams)
         }
         'Update' {
+            if ($null -ne $ConsoleSourceName -and $ConsoleSourceName -ne '' -and
+                -not (Test-ConsoleRequiredValue -Value $ConsoleSourceName -Description 'ConsoleSourceName')) { return $false }
             return (Update-WinGetSource -Name $ConsoleSourceName)
         }
         'Remove' {
@@ -1616,21 +2030,35 @@ try {
             return (Remove-WinGetSource -Name $ConsoleSourceName)
         }
         'Reset' {
+            if ($null -ne $ConsoleSourceName -and $ConsoleSourceName -ne '' -and
+                -not (Test-ConsoleRequiredValue -Value $ConsoleSourceName -Description 'ConsoleSourceName')) { return $false }
             return (Reset-WinGetSource -Name $ConsoleSourceName -Force:$ConsoleForce)
         }
         'Export' {
+            if ($null -ne $ConsoleSourceName -and $ConsoleSourceName -ne '' -and
+                -not (Test-ConsoleRequiredValue -Value $ConsoleSourceName -Description 'ConsoleSourceName')) { return $false }
             $result = Export-WinGetSource -Name $ConsoleSourceName
-            if ($result.Output) {
-                if ([string]::IsNullOrWhiteSpace($ConsoleSourceExportPath)) {
-                    Write-Information $result.Output -InformationAction Continue
+            if (-not $result.Success) { return $false }
+            if ([string]::IsNullOrWhiteSpace([string]$result.Output)) {
+                if (-not [string]::IsNullOrWhiteSpace($ConsoleSourceExportPath)) {
+                    Write-LogMessage 'Source export returned no output; no file was written.' -Level Error
+                    return $false
                 }
-                else {
-                    $resolvedPath = Test-SafePathPolicy -Path $ConsoleSourceExportPath -AllowNonExisting
-                    Set-Content -Path $resolvedPath -Value $result.Output -Encoding UTF8
-                    Write-LogMessage "Source export written to: $resolvedPath" -Level Success
-                }
+                return $true
             }
-            return [bool]$result.Success
+            if ([string]::IsNullOrWhiteSpace($ConsoleSourceExportPath)) {
+                Write-Information $result.Output -InformationAction Continue
+            }
+            else {
+                $resolvedPath = Test-SafePathPolicy -Path $ConsoleSourceExportPath -AllowNonExisting
+                $parentDirectory = [System.IO.Path]::GetDirectoryName($resolvedPath)
+                if ($parentDirectory -and -not (Test-Path -LiteralPath $parentDirectory)) {
+                    $null = [System.IO.Directory]::CreateDirectory($parentDirectory)
+                }
+                Write-Utf8NoBomFile -Path $resolvedPath -Content $result.Output
+                Write-LogMessage "Source export written to: $resolvedPath" -Level Success
+            }
+            return $true
         }
         default {
             Write-LogMessage "Unsupported Source sub-action: $subAction" -Level Error
@@ -1662,7 +2090,11 @@ try {
 
     switch ($subAction) {
         'List' {
-            $pins = @(Get-WinGetPins -PackageId $ConsolePinPackageId -Source $ConsolePinSource)
+            if ($null -ne $ConsolePinPackageId -and $ConsolePinPackageId -ne '' -and
+                -not (Test-ConsoleRequiredValue -Value $ConsolePinPackageId -Description 'ConsolePinPackageId')) { return $false }
+            if ($null -ne $ConsolePinSource -and $ConsolePinSource -ne '' -and
+                -not (Test-ConsoleRequiredValue -Value $ConsolePinSource -Description 'ConsolePinSource')) { return $false }
+            $pins = @(Get-WinGetPins -PackageId $ConsolePinPackageId -Source $ConsolePinSource -ThrowOnError)
             Write-ConsoleToolOutput -Title 'Native WinGet Pins' -Data $pins
             return $true
         }
@@ -1680,6 +2112,8 @@ try {
             return (Remove-WinGetPin -PackageId $ConsolePinPackageId -Source $ConsolePinSource -Installed:$ConsolePinInstalled)
         }
         'Reset' {
+            if ($null -ne $ConsolePinSource -and $ConsolePinSource -ne '' -and
+                -not (Test-ConsoleRequiredValue -Value $ConsolePinSource -Description 'ConsolePinSource')) { return $false }
             return (Reset-WinGetPins -Source $ConsolePinSource -Force:$ConsoleForce)
         }
         default {
@@ -1775,16 +2209,19 @@ try {
 
     switch ($subAction) {
         'List' {
-            $rows = @(Get-WinGetConfigurationList)
+            $rows = @(Get-WinGetConfigurationList -ThrowOnError)
             Write-ConsoleToolOutput -Title 'WinGet Configuration History' -Data $rows
             return $true
         }
         'Show' {
             if (-not (Test-ConsoleRequiredValue -Value $ConsoleConfigurationPath -Description 'ConsoleConfigurationPath')) { return $false }
             $configuration = Get-WinGetConfiguration -FilePath $ConsoleConfigurationPath
-            if ($configuration) {
+            if ($configuration -and $configuration.ValidationStatus -ne 'Invalid') {
                 Write-ConsoleToolOutput -Title 'WinGet Configuration' -Data $configuration
                 return $true
+            }
+            if ($configuration -and $configuration.ValidationStatus -eq 'Invalid') {
+                Write-LogMessage 'WinGet configuration validation is Invalid.' -Level Error
             }
             return $false
         }
@@ -1805,12 +2242,15 @@ try {
             if (-not (Test-ConsoleRequiredValue -Value $ConsoleConfigurationOutputPath -Description 'ConsoleConfigurationOutputPath')) { return $false }
             $resolvedPath = Test-SafePathPolicy -Path $ConsoleConfigurationOutputPath -AllowNonExisting
 
-            if (-not [string]::IsNullOrWhiteSpace($ConsoleConfigurationPackageId)) {
+            if ($null -ne $ConsoleConfigurationPackageId -and $ConsoleConfigurationPackageId -ne '') {
+                if (-not (Test-ConsoleRequiredValue -Value $ConsoleConfigurationPackageId -Description 'ConsoleConfigurationPackageId')) { return $false }
                 return (Export-WinGetConfiguration -OutputPath $resolvedPath -PackageId $ConsoleConfigurationPackageId)
             }
 
-            if (-not [string]::IsNullOrWhiteSpace($ConsoleConfigurationModule) -or -not [string]::IsNullOrWhiteSpace($ConsoleConfigurationResource)) {
-                if ([string]::IsNullOrWhiteSpace($ConsoleConfigurationModule) -or [string]::IsNullOrWhiteSpace($ConsoleConfigurationResource)) {
+            if (($null -ne $ConsoleConfigurationModule -and $ConsoleConfigurationModule -ne '') -or
+                ($null -ne $ConsoleConfigurationResource -and $ConsoleConfigurationResource -ne '')) {
+                if (-not (Test-ConsoleRequiredValue -Value $ConsoleConfigurationModule -Description 'ConsoleConfigurationModule') -or
+                    -not (Test-ConsoleRequiredValue -Value $ConsoleConfigurationResource -Description 'ConsoleConfigurationResource')) {
                     Write-LogMessage 'Configure export by resource requires both -ConsoleConfigurationModule and -ConsoleConfigurationResource.' -Level Error
                     return $false
                 }
@@ -1883,6 +2323,11 @@ try {
     if (-not $isBatch -and $exportPath -notmatch '\.ps1$') {
         $exportPath = "$exportPath.ps1"
     }
+    $exportPath = Test-SafePathPolicy -Path $exportPath -AllowNonExisting
+    $exportParent = [System.IO.Path]::GetDirectoryName($exportPath)
+    if ($exportParent -and -not (Test-Path -LiteralPath $exportParent)) {
+        $null = [System.IO.Directory]::CreateDirectory($exportParent)
+    }
 
     $sortedApps = @($fromJson.Applications | Sort-Object Name, PackageId)
 
@@ -1893,7 +2338,7 @@ try {
     }
     else {
         $scriptContent = New-DeploymentScriptContent -Applications $sortedApps -ListName $listName
-        Set-Content -Path $exportPath -Value $scriptContent -Encoding UTF8
+        Set-Content -LiteralPath $exportPath -Value $scriptContent -Encoding UTF8
     }
 
     $kindLabel = if ($isBatch) { 'batch deployment file' } else { 'deployment script' }
@@ -1951,6 +2396,15 @@ function Invoke-ConsoleModeAction {
     param()
 
 try {
+    if ($ConsoleRingPercent -lt 0 -or $ConsoleRingPercent -gt 100) {
+        Write-LogMessage 'ConsoleRingPercent must be between 0 and 100 (0 means unset).' -Level Error
+        return $false
+    }
+    if ($ConsoleRing -eq 'All' -and $ConsoleRingPercent -ne 0) {
+        Write-LogMessage 'A nonzero ConsoleRingPercent cannot be combined with ConsoleRing All.' -Level Error
+        return $false
+    }
+
     Write-Information "`n=== WinGet Application Manager - Console Mode ===" -InformationAction Continue
 
     if ($ConsoleAction -in @("Hash", "Validate", "DscV3", "Source", "Pin", "Settings", "Configure")) {
@@ -1998,6 +2452,16 @@ try {
     Write-ConsolePlanSummary -Plan $planBundle.Plan
 
     if ($ConsoleAction -eq "Plan") {
+        if (-not [string]::IsNullOrWhiteSpace($ConsoleReportPath)) {
+            $reportArtifact = [PSCustomObject]@{
+                ArtifactType = "Plan"
+                Plan         = $planBundle.Plan
+            }
+            $artifactPath = Export-ConsoleArtifact -Artifact $reportArtifact -ArtifactName "console-plan-report" -OutputPath $ConsoleReportPath
+            if (-not $artifactPath) {
+                return $false
+            }
+        }
         return [bool]$planBundle.Plan.Preflight.Passed
     }
 
@@ -2030,15 +2494,7 @@ try {
             return $false
         }
 
-        if ($applyReport.BlockedByPreflight) {
-            return $false
-        }
-
-        if ($applyReport.FailureCount -gt 0) {
-            return $false
-        }
-
-        return $true
+        return [bool]$applyReport.Success
     }
 
     Write-LogMessage "Unsupported console action: $ConsoleAction" -Level Error

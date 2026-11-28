@@ -8,6 +8,8 @@ param(
     [string]$OutputPath
 )
 
+$ErrorActionPreference = 'Stop'
+
 # Resolve defaults in the body, not in the param block: under `powershell.exe -File`,
 # $PSScriptRoot is still empty while parameter defaults are evaluated, so the script
 # could only ever be run from an interactive session.
@@ -16,8 +18,11 @@ if ([string]::IsNullOrWhiteSpace($OutputPath)) { $OutputPath = Join-Path $PSScri
 
 $resolvedModuleRoot = (Resolve-Path -LiteralPath $ModuleRoot -ErrorAction Stop).Path.TrimEnd('\')
 # Localization.json drives every UI string, so it must be integrity-verified alongside code.
-$files = Get-ChildItem -LiteralPath $resolvedModuleRoot -Recurse -File |
-    Where-Object { $_.Extension -in @('.ps1', '.json') -and $_.Name -notlike '._*' }
+$files = @(Get-ChildItem -LiteralPath $resolvedModuleRoot -Recurse -File -ErrorAction Stop |
+    Where-Object { $_.Extension -in @('.ps1', '.psm1', '.json') -and $_.Name -notlike '._*' })
+if ($files.Count -eq 0) {
+    throw "No PowerShell or JSON module files found under '$resolvedModuleRoot'."
+}
 
 # The manifest is committed and security-relevant, so it must be byte-reproducible: any clone
 # regenerating unchanged modules should produce an identical file, which makes a diff mean "a
@@ -31,7 +36,13 @@ $manifest = [ordered]@{
 
 foreach ($file in $files) {
     $relativePath = $file.FullName.Substring($resolvedModuleRoot.Length + 1).Replace('\', '/')
-    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+    if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to hash reparse-point module file: $relativePath"
+    }
+    $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+    if ([string]::IsNullOrWhiteSpace($hash)) {
+        throw "Get-FileHash returned no hash for '$($file.FullName)'."
+    }
     $manifest.Files += [ordered]@{
         Path     = $relativePath
         Hash     = $hash
@@ -42,7 +53,7 @@ foreach ($file in $files) {
 
 $outputDirectory = Split-Path -Path $OutputPath -Parent
 if (-not [string]::IsNullOrWhiteSpace($outputDirectory) -and -not (Test-Path -LiteralPath $outputDirectory)) {
-    New-Item -Path $outputDirectory -ItemType Directory -Force | Out-Null
+    New-Item -Path $outputDirectory -ItemType Directory -Force -ErrorAction Stop | Out-Null
 }
 
 # Byte-reproducible on both runtimes: Set-Content -Encoding UTF8 writes a BOM on Windows PowerShell 5.1

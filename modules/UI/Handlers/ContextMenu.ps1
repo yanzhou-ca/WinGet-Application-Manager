@@ -115,17 +115,17 @@ function New-ApplicationContextMenu {
             }
         }
 
-        if ($bulkTargetApps.Count -gt 0) {
+        if ($appsForAdd.Count -gt 0) {
             $installMenuItem = New-Object System.Windows.Controls.MenuItem -Property @{
                 Header = "Install/Update $headerSuffix"
-                Tag    = $bulkTargetApps
+                Tag    = $appsForAdd
             }
             $installMenuItem.Add_Click({ Start-BulkOperation -Applications $this.Tag -OperationType "Install" })
             $contextMenu.Items.Add($installMenuItem) | Out-Null
 
             $downloadMenuItem = New-Object System.Windows.Controls.MenuItem -Property @{
                 Header = "Download & Cache $headerSuffix"
-                Tag    = $bulkTargetApps
+                Tag    = $appsForAdd
             }
             $downloadMenuItem.Add_Click({
                 $apps = $this.Tag
@@ -158,7 +158,7 @@ function New-ApplicationContextMenu {
             })
             $contextMenu.Items.Add($downloadMenuItem) | Out-Null
 
-            $uninstallableApps = @($bulkTargetApps | Where-Object { $_.IsInstalled })
+            $uninstallableApps = @($appsForAdd | Where-Object { $_.IsInstalled })
             if ($uninstallableApps.Count -gt 0) {
                 $uninstallMenuItem = New-Object System.Windows.Controls.MenuItem -Property @{
                     Header = "Uninstall $headerSuffix"
@@ -181,11 +181,8 @@ function New-ApplicationContextMenu {
         }
 
         $detailsTarget = $null
-        if ($bulkTargetApps.Count -eq 1) {
-            $detailsTarget = $bulkTargetApps[0]
-        }
-        elseif ($bulkTargetApps.Count -eq 0 -and $focusedApp) {
-            $detailsTarget = $focusedApp
+        if ($appsForAdd.Count -eq 1) {
+            $detailsTarget = $appsForAdd[0]
         }
 
         if ($detailsTarget) {
@@ -214,23 +211,9 @@ function New-ApplicationContextMenu {
                 }
                 $repairMenuItem.Add_Click({
                     $app = $this.Tag
-                    $repairResult = Invoke-ApplicationRepair -Application $app
-                    if ($repairResult.Success) {
-                        [System.Windows.MessageBox]::Show(
-                            "Repair completed successfully for '$($app.Name)'.",
-                            "Repair",
-                            "OK",
-                            "Information"
-                        )
-                    }
-                    else {
-                        [System.Windows.MessageBox]::Show(
-                            "Repair failed for '$($app.Name)':`n$($repairResult.ErrorMessage)",
-                            "Repair Failed",
-                            "OK",
-                            "Error"
-                        )
-                    }
+                    Start-ToolsMutation -Command 'Invoke-ApplicationRepair' -Parameters @{ Application = $app } `
+                        -SuccessMessage "Repair completed successfully for '$($app.Name)'." `
+                        -FailureMessage "Repair failed for '$($app.Name)'."
                 })
                 $contextMenu.Items.Add($repairMenuItem) | Out-Null
             }

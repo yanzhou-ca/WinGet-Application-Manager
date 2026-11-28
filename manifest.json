@@ -1,257 +1,257 @@
 {
-  "ModuleRoot": "modules",
-  "Files": [
-    {
-      "Path": "App/Database.ps1",
-      "Hash": "39AB3A9A1F0C329985C8BA81ADE285E28C37DEFF8680936E57A390F2D839E289",
-      "Required": true,
-      "Size": 15582
-    },
-    {
-      "Path": "App/Security.ps1",
-      "Hash": "92816D19BFB56B1DDD1A97DF4E49B1CE01E46957EE4E6C113AD2AB4758089A35",
-      "Required": true,
-      "Size": 28720
-    },
-    {
-      "Path": "App/Services.ps1",
-      "Hash": "3CAA7E4788EA1D2957FB3C55B15DA2FE619EC8F7278F75257E1B04713FEB6E10",
-      "Required": true,
-      "Size": 78637
-    },
-    {
-      "Path": "Bootstrap/Bootstrap.ps1",
-      "Hash": "1F767CAC37AA60BBFF55A5BD7AE8A8D3ACA40EA66C12A46712F7DA7822224791",
-      "Required": true,
-      "Size": 4110
-    },
-    {
-      "Path": "Bootstrap/EntryPoints.ps1",
-      "Hash": "B272EBEF4173BFCC167DCB34AF8FA2381B13AC50CF1894D2C920F973CBB30542",
-      "Required": true,
-      "Size": 8385
-    },
-    {
-      "Path": "Console/Mode.ps1",
-      "Hash": "995A6480FBCBF21BE3BCD4C1E485A62C99078BAAEDD7A1BE68568A8F3F124A88",
-      "Required": true,
-      "Size": 80280
-    },
-    {
-      "Path": "Core/CacheOptimizer.ps1",
-      "Hash": "C29C0F04A6B80C94BC28385AFFC08E2684B39FABB1BB1020835E28FE808DDDD1",
-      "Required": true,
-      "Size": 20077
-    },
-    {
-      "Path": "Core/Config.ps1",
-      "Hash": "FD84D6D4B4380CCF4829807CC6E03DB8435446F9BD60763CCD37A364291C8455",
-      "Required": true,
-      "Size": 45845
-    },
-    {
-      "Path": "Core/IncrementalState.ps1",
-      "Hash": "C223C7DDCEC75598D0B044B6BE172FEDD746664020F17F93AAC64814E4B504D8",
-      "Required": true,
-      "Size": 13065
-    },
-    {
-      "Path": "Core/Monitoring.ps1",
-      "Hash": "4EB959AD22879DC46CEBAB998EA378B543FE4A45EF7E5BAE4FB8892D33C3793A",
-      "Required": true,
-      "Size": 25491
-    },
-    {
-      "Path": "Core/State.ps1",
-      "Hash": "215BA41169F171D0A97AD3CD5524D4BB71C10A688D16D9AE8052B08E6B858316",
-      "Required": true,
-      "Size": 2426
-    },
-    {
-      "Path": "Core/StateManagement.ps1",
-      "Hash": "BB5DB474F6CA799D6C918A045AD88C9866C6D1E6A4379464AE86333BD3352D27",
-      "Required": true,
-      "Size": 11196
-    },
-    {
-      "Path": "Core/Types.ps1",
-      "Hash": "81C36A49E947A70D7A4358991FA7F2C334A59EBD9F25EED549486E00FFA33166",
-      "Required": true,
-      "Size": 29131
-    },
-    {
-      "Path": "Core/Utilities.ps1",
-      "Hash": "145FAB9AAADEB402F7CDFCBFD707E220460BA93B5F5C528C423EA0E778CC22EC",
-      "Required": true,
-      "Size": 83423
-    },
-    {
-      "Path": "Infra/CacheManager.ps1",
-      "Hash": "43EB234EFA2EC8AC210A745B5EA7FB18B78D94070E3B01B35FDDAB50D944619B",
-      "Required": true,
-      "Size": 24559
-    },
-    {
-      "Path": "Infra/DependencyResolver.ps1",
-      "Hash": "C5F8FE0506CEC95684F2952BD82ADDAD8AF51A50764B98FC6CAF92086BA2E09D",
-      "Required": true,
-      "Size": 17937
-    },
-    {
-      "Path": "Infra/Parser.ps1",
-      "Hash": "79117955A75958850773A7F4354DC8259AD55220970DF67FB9CDE100BF55ABDC",
-      "Required": true,
-      "Size": 10646
-    },
-    {
-      "Path": "Infra/Persistence.ps1",
-      "Hash": "06E83A746F892A245893A815C883AA0E16F68A27552DE00726C67D14B49557AF",
-      "Required": true,
-      "Size": 71197
-    },
-    {
-      "Path": "Infra/RepairEngine.ps1",
-      "Hash": "6DDBB0093979217DD808F806E1C110B3F1F33CCF755386B03CB49DD05684AF31",
-      "Required": true,
-      "Size": 2997
-    },
-    {
-      "Path": "Infra/Reporting.ps1",
-      "Hash": "FF5D6610363CA96E46B1A563E8DD3FC05E41EF20E59468501E5186DACC483804",
-      "Required": true,
-      "Size": 15708
-    },
-    {
-      "Path": "Infra/StateStore.ps1",
-      "Hash": "96A02767C2B3D57493AAB579BECF146B6664A47353F68633AD6443980E0C3559",
-      "Required": true,
-      "Size": 30385
-    },
-    {
-      "Path": "Infra/WinGet.ps1",
-      "Hash": "4E692358B8A6CA3C1F24B1CE4CE0AD498AA14269C97FF7C15B4B1C19CDAEA507",
-      "Required": true,
-      "Size": 13004
-    },
-    {
-      "Path": "Observability/Observability.ps1",
-      "Hash": "4725541484D3B215265037B51372432B73FADD9A05527105B7C2CD603DC0550F",
-      "Required": true,
-      "Size": 18093
-    },
-    {
-      "Path": "UI/Components.ps1",
-      "Hash": "6D4F9728FF239F21FFE6B57C2EC4C92D5591F7869A07B3C5C1B929EE78B0DE64",
-      "Required": true,
-      "Size": 538
-    },
-    {
-      "Path": "UI/Handlers.ps1",
-      "Hash": "D18162916734B803A0014763C5C88F34AEAD2AD6B5916AB139B67D65F417D63C",
-      "Required": true,
-      "Size": 1822
-    },
-    {
-      "Path": "UI/Localization.json",
-      "Hash": "41B8457AC5EC9F0D5A4C3A26E14AA705448765312AAED4198FAED52F5083FD8A",
-      "Required": true,
-      "Size": 11148
-    },
-    {
-      "Path": "UI/Presenters.ps1",
-      "Hash": "877364AF0480F7BC894EC463C406562BE56B5ABB438647CC47B047479C2000ED",
-      "Required": true,
-      "Size": 26636
-    },
-    {
-      "Path": "UI/Resources.ps1",
-      "Hash": "50FBDE4F1EB433EC7CE0FA25ECFA32803271ACB8EBCE645912EA6E6B742F287A",
-      "Required": true,
-      "Size": 15900
-    },
-    {
-      "Path": "UI/Components/GridView.ps1",
-      "Hash": "816976CE6B3CB64E13BBBACD4A3029C214A6551E1ED877C0652B2D6AFA94E938",
-      "Required": true,
-      "Size": 18315
-    },
-    {
-      "Path": "UI/Components/Styles.ps1",
-      "Hash": "E53E58E1E906F8329E0009A955646BA8F9B3B4468AEDCBEB2247B11F0DA01FAE",
-      "Required": true,
-      "Size": 48537
-    },
-    {
-      "Path": "UI/Components/Tabs.ps1",
-      "Hash": "5BE4C6436A6268128AA2BF68F3A4F2E4E4D32132593B00FCE65B512584A0741E",
-      "Required": true,
-      "Size": 8410
-    },
-    {
-      "Path": "UI/Components/Window.ps1",
-      "Hash": "1970E3BB5C7366B9D49434FC918D18097E225578F3E640F3DC7993036C6C0B03",
-      "Required": true,
-      "Size": 45753
-    },
-    {
-      "Path": "UI/Handlers/BackgroundRefresh.ps1",
-      "Hash": "6FF6740F81B688E56E3707905F4BAE84E720483A5E06B577ED0B0CEDCFE8B12B",
-      "Required": true,
-      "Size": 26021
-    },
-    {
-      "Path": "UI/Handlers/BulkOperations.ps1",
-      "Hash": "9AA8F5A297664B8F4A5EBE1676D48E4DA55C1EE90F82E72BD97D1B0F17CE8851",
-      "Required": true,
-      "Size": 26696
-    },
-    {
-      "Path": "UI/Handlers/CacheDialog.ps1",
-      "Hash": "0D2FBA2C77655C8BDB3DF75E278E3D8C855D3B1FBF5DB3318ECF2112D4B23F9E",
-      "Required": true,
-      "Size": 12153
-    },
-    {
-      "Path": "UI/Handlers/ContextMenu.ps1",
-      "Hash": "B0A82EB440048B19C23372A80AEEC50554B9C1BE78B90AAF53784FAEBD1A14AE",
-      "Required": true,
-      "Size": 11487
-    },
-    {
-      "Path": "UI/Handlers/DetailsDialog.ps1",
-      "Hash": "5D2660D718E1BAE67EB0CC120C875E7218E901DC6D0890ED989160861B86100F",
-      "Required": true,
-      "Size": 22547
-    },
-    {
-      "Path": "UI/Handlers/EventWiring.ps1",
-      "Hash": "3C66F9B40708B5B53713BFE72B671267B4DD6090E971C56FA1B19610423E7CF9",
-      "Required": true,
-      "Size": 12378
-    },
-    {
-      "Path": "UI/Handlers/ExportDialog.ps1",
-      "Hash": "C0F6E1474745BF51DCEB6DC63C7A80BDEE38741E2263BBF68DCA6FF204CD198B",
-      "Required": true,
-      "Size": 24047
-    },
-    {
-      "Path": "UI/Handlers/InfoDialogs.ps1",
-      "Hash": "361A49D244F3C0031CF13027168C55543C5CABD8E63CABDD08F8C39B794AC90A",
-      "Required": true,
-      "Size": 11832
-    },
-    {
-      "Path": "UI/Handlers/Search.ps1",
-      "Hash": "EAFE554D1100D1287D5F1D658C54A7739CC77227C6C094173DC347F248FC01DA",
-      "Required": true,
-      "Size": 14244
-    },
-    {
-      "Path": "UI/Handlers/ToolsWindow.ps1",
-      "Hash": "9754C7343F20CB54CD76A424790CEC914E75DBA5641E0B07FE9D950F2F087CAA",
-      "Required": true,
-      "Size": 35702
-    }
-  ]
+    "ModuleRoot":  "modules",
+    "Files":  [
+                  {
+                      "Path":  "App/Database.ps1",
+                      "Hash":  "890C6172A12C074F61663B4CD6ACD5444FB502F6F2D064C8E86A938F780E345F",
+                      "Required":  true,
+                      "Size":  16112
+                  },
+                  {
+                      "Path":  "App/Security.ps1",
+                      "Hash":  "D9D43A0E85135A13191CD70B43DE9458F2BA13AEDE9B6ADA65C1127FDFD2478F",
+                      "Required":  true,
+                      "Size":  36140
+                  },
+                  {
+                      "Path":  "App/Services.ps1",
+                      "Hash":  "559B6B04E4879BF386630D6079D51DCA3FC5480F8AFB3D602DDBBFB15D63C55A",
+                      "Required":  true,
+                      "Size":  101613
+                  },
+                  {
+                      "Path":  "Bootstrap/Bootstrap.ps1",
+                      "Hash":  "0BA8BDCCB88FDDF6AB7C6A0C6D644EC6801EAEDF53906D003281EE1EF0430C65",
+                      "Required":  true,
+                      "Size":  4597
+                  },
+                  {
+                      "Path":  "Bootstrap/EntryPoints.ps1",
+                      "Hash":  "362270AD06DF91BEAAB096A14DE1D49CA47B80C41F321561188D105BE4316239",
+                      "Required":  true,
+                      "Size":  8665
+                  },
+                  {
+                      "Path":  "Console/Mode.ps1",
+                      "Hash":  "D4D413E315BC7AED7ABD580253AB0820D23AE30597ADDE0F08AA7BCC80083532",
+                      "Required":  true,
+                      "Size":  102659
+                  },
+                  {
+                      "Path":  "Core/CacheOptimizer.ps1",
+                      "Hash":  "C29C0F04A6B80C94BC28385AFFC08E2684B39FABB1BB1020835E28FE808DDDD1",
+                      "Required":  true,
+                      "Size":  20077
+                  },
+                  {
+                      "Path":  "Core/Config.ps1",
+                      "Hash":  "3649154C1DBDB7C35A465C1756E1FA42CF4114AE37F4CD71B133D6940DB2BAB1",
+                      "Required":  true,
+                      "Size":  50568
+                  },
+                  {
+                      "Path":  "Core/IncrementalState.ps1",
+                      "Hash":  "0C675650B4753AD00229939C467561BAE863437BC5C7300E4CD48CAEECEAFB7B",
+                      "Required":  true,
+                      "Size":  13596
+                  },
+                  {
+                      "Path":  "Core/Monitoring.ps1",
+                      "Hash":  "4EB959AD22879DC46CEBAB998EA378B543FE4A45EF7E5BAE4FB8892D33C3793A",
+                      "Required":  true,
+                      "Size":  25491
+                  },
+                  {
+                      "Path":  "Core/State.ps1",
+                      "Hash":  "215BA41169F171D0A97AD3CD5524D4BB71C10A688D16D9AE8052B08E6B858316",
+                      "Required":  true,
+                      "Size":  2426
+                  },
+                  {
+                      "Path":  "Core/StateManagement.ps1",
+                      "Hash":  "BB5DB474F6CA799D6C918A045AD88C9866C6D1E6A4379464AE86333BD3352D27",
+                      "Required":  true,
+                      "Size":  11196
+                  },
+                  {
+                      "Path":  "Core/Types.ps1",
+                      "Hash":  "81C36A49E947A70D7A4358991FA7F2C334A59EBD9F25EED549486E00FFA33166",
+                      "Required":  true,
+                      "Size":  29131
+                  },
+                  {
+                      "Path":  "Core/Utilities.ps1",
+                      "Hash":  "96E9FD7C9213692E2F0A737BE12633ED43BC7962870077BD68E8A7281FB2C3FD",
+                      "Required":  true,
+                      "Size":  114486
+                  },
+                  {
+                      "Path":  "Infra/CacheManager.ps1",
+                      "Hash":  "3CF9FB767C627FE48BA9F93FB9D6A8FA7C5A11AA8DCC8FC6AF00EB6AFC38FD07",
+                      "Required":  true,
+                      "Size":  66926
+                  },
+                  {
+                      "Path":  "Infra/DependencyResolver.ps1",
+                      "Hash":  "5178165A299394F76FD98764802107DB6EC6020250BE4BB308F16581507A1026",
+                      "Required":  true,
+                      "Size":  24427
+                  },
+                  {
+                      "Path":  "Infra/Parser.ps1",
+                      "Hash":  "CFECCEDFB31D4D14348043919F2905117B5A4595B9FEE95CB7C9FB20D5CDABBC",
+                      "Required":  true,
+                      "Size":  10548
+                  },
+                  {
+                      "Path":  "Infra/Persistence.ps1",
+                      "Hash":  "CBD2FDE1DB71E8125BAF1CE4012012B328F0E84FFBDE9C4A5DE728141D376B68",
+                      "Required":  true,
+                      "Size":  90907
+                  },
+                  {
+                      "Path":  "Infra/RepairEngine.ps1",
+                      "Hash":  "89122387336D7D70EEC15062AB951969943CE8F49FEFCA6886315F931B4B42D8",
+                      "Required":  true,
+                      "Size":  4691
+                  },
+                  {
+                      "Path":  "Infra/Reporting.ps1",
+                      "Hash":  "EB6108BDC5F29DA2968194A58523B0D40E71416FCBE879B5CE989A71BA3D2D80",
+                      "Required":  true,
+                      "Size":  17982
+                  },
+                  {
+                      "Path":  "Infra/StateStore.ps1",
+                      "Hash":  "B9C4694985F1AB0E75261B8B924F1C571611E2E2ABEAA37DBF4017F7C456464B",
+                      "Required":  true,
+                      "Size":  59486
+                  },
+                  {
+                      "Path":  "Infra/WinGet.ps1",
+                      "Hash":  "4E692358B8A6CA3C1F24B1CE4CE0AD498AA14269C97FF7C15B4B1C19CDAEA507",
+                      "Required":  true,
+                      "Size":  13004
+                  },
+                  {
+                      "Path":  "Observability/Observability.ps1",
+                      "Hash":  "95384E72CF6C73D167547A7132561823CB42FA72F3A076E9E6C94D0AAE6CC7BD",
+                      "Required":  true,
+                      "Size":  22297
+                  },
+                  {
+                      "Path":  "UI/Components.ps1",
+                      "Hash":  "6D4F9728FF239F21FFE6B57C2EC4C92D5591F7869A07B3C5C1B929EE78B0DE64",
+                      "Required":  true,
+                      "Size":  538
+                  },
+                  {
+                      "Path":  "UI/Handlers.ps1",
+                      "Hash":  "D18162916734B803A0014763C5C88F34AEAD2AD6B5916AB139B67D65F417D63C",
+                      "Required":  true,
+                      "Size":  1822
+                  },
+                  {
+                      "Path":  "UI/Localization.json",
+                      "Hash":  "41B8457AC5EC9F0D5A4C3A26E14AA705448765312AAED4198FAED52F5083FD8A",
+                      "Required":  true,
+                      "Size":  11148
+                  },
+                  {
+                      "Path":  "UI/Presenters.ps1",
+                      "Hash":  "C2B1836D1441BBF40076C7D13F2C412D58368ADA027DC496621CFED15012ADC7",
+                      "Required":  true,
+                      "Size":  26792
+                  },
+                  {
+                      "Path":  "UI/Resources.ps1",
+                      "Hash":  "50FBDE4F1EB433EC7CE0FA25ECFA32803271ACB8EBCE645912EA6E6B742F287A",
+                      "Required":  true,
+                      "Size":  15900
+                  },
+                  {
+                      "Path":  "UI/Components/GridView.ps1",
+                      "Hash":  "816976CE6B3CB64E13BBBACD4A3029C214A6551E1ED877C0652B2D6AFA94E938",
+                      "Required":  true,
+                      "Size":  18315
+                  },
+                  {
+                      "Path":  "UI/Components/Styles.ps1",
+                      "Hash":  "E53E58E1E906F8329E0009A955646BA8F9B3B4468AEDCBEB2247B11F0DA01FAE",
+                      "Required":  true,
+                      "Size":  48537
+                  },
+                  {
+                      "Path":  "UI/Components/Tabs.ps1",
+                      "Hash":  "DCB75BAE2944B554FFB17F9C6F02EEC6805EDFD2B26A7E9D6B672F3A7DA29CC4",
+                      "Required":  true,
+                      "Size":  8693
+                  },
+                  {
+                      "Path":  "UI/Components/Window.ps1",
+                      "Hash":  "1970E3BB5C7366B9D49434FC918D18097E225578F3E640F3DC7993036C6C0B03",
+                      "Required":  true,
+                      "Size":  45753
+                  },
+                  {
+                      "Path":  "UI/Handlers/BackgroundRefresh.ps1",
+                      "Hash":  "255CFFF433AF82B3918719C85CB496341C71CE2A141D5272999126817056BE07",
+                      "Required":  true,
+                      "Size":  26225
+                  },
+                  {
+                      "Path":  "UI/Handlers/BulkOperations.ps1",
+                      "Hash":  "9F24FFE45F932CF95144AB40F838DA19DD0930967648A85F2C613FD71BC6C809",
+                      "Required":  true,
+                      "Size":  31483
+                  },
+                  {
+                      "Path":  "UI/Handlers/CacheDialog.ps1",
+                      "Hash":  "CAB49DFC35645F6F5AC363BB386207EBC2D5B524B8935F3FF08947613936BFB0",
+                      "Required":  true,
+                      "Size":  11869
+                  },
+                  {
+                      "Path":  "UI/Handlers/ContextMenu.ps1",
+                      "Hash":  "64753951957D919F3E05776EF63C1F21CC3C1D62FBC00B80819269CF5CEBAB63",
+                      "Required":  true,
+                      "Size":  10840
+                  },
+                  {
+                      "Path":  "UI/Handlers/DetailsDialog.ps1",
+                      "Hash":  "DCFC9F32756F987D8AC961855672A6544C1BAEB6108D628FEA59FC0EFC1E636E",
+                      "Required":  true,
+                      "Size":  22681
+                  },
+                  {
+                      "Path":  "UI/Handlers/EventWiring.ps1",
+                      "Hash":  "280256AB5BDA34ED9961A184B343CF51955C1225FF8ABBE22D4FECF058F2C900",
+                      "Required":  true,
+                      "Size":  14967
+                  },
+                  {
+                      "Path":  "UI/Handlers/ExportDialog.ps1",
+                      "Hash":  "665EAB44CD576D908F4713D20AF8740F9409790D90902893DC71E2D224327558",
+                      "Required":  true,
+                      "Size":  23993
+                  },
+                  {
+                      "Path":  "UI/Handlers/InfoDialogs.ps1",
+                      "Hash":  "02B586083593AF29653D74DD37BA144DBE5B5D78F625C1D64EBA9A1DA450D698",
+                      "Required":  true,
+                      "Size":  11967
+                  },
+                  {
+                      "Path":  "UI/Handlers/Search.ps1",
+                      "Hash":  "6458BBDE483423913B1EED55A50DAC5D4AFB3236660521857F58A3BEC5E29065",
+                      "Required":  true,
+                      "Size":  15239
+                  },
+                  {
+                      "Path":  "UI/Handlers/ToolsWindow.ps1",
+                      "Hash":  "5ADE12F95DEB0339E73F32228E213BA87E3C88190E053891367862168CC55B56",
+                      "Required":  true,
+                      "Size":  45528
+                  }
+              ]
 }

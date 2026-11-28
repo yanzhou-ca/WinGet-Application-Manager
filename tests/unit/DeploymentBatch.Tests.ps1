@@ -25,6 +25,18 @@ Describe 'New-DeploymentBatchContent + Write-TextFileNoBom (batch export)' {
         { New-DeploymentBatchContent -Applications @($bad) -ListName 'x' } | Should -Throw
     }
 
+    It 'rejects a DesiredVersion that injects additional WinGet options' {
+        $bad = [ApplicationInfo]::new('Bad', 'Bad.App')
+        $bad.DesiredVersion = '1.0 --source Attacker.Source --force'
+        { New-DeploymentBatchContent -Applications @($bad) -ListName 'x' } | Should -Throw
+    }
+
+    It 'rejects a Source value that injects additional WinGet options' {
+        $bad = [ApplicationInfo]::new('Bad', 'Bad.App')
+        $bad.Source = 'corp --accept-package-agreements'
+        { New-DeploymentBatchContent -Applications @($bad) -ListName 'x' } | Should -Throw
+    }
+
     It 'Write-TextFileNoBom writes UTF-8 without a BOM' {
         $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("wgam-bom-" + [guid]::NewGuid().ToString('N') + ".bat")
         try {
@@ -36,10 +48,16 @@ Describe 'New-DeploymentBatchContent + Write-TextFileNoBom (batch export)' {
         finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
 
-    It 'switches the console to UTF-8 (chcp 65001) before any winget output' {
+    It 'switches the console to UTF-8 with absolute System32 chcp.com before any winget output' {
         $content = New-DeploymentBatchContent -Applications @([ApplicationInfo]::new('Git', 'Git.Git')) -ListName 'x'
-        $content | Should -Match 'chcp 65001 >nul'
-        $content.IndexOf('chcp 65001') | Should -BeLessThan $content.IndexOf('winget install')
+        $lines = @($content -split '\r?\n')
+        $chcpLine = '"%SystemRoot%\System32\chcp.com" 65001 >nul'
+        $echoIndex = [Array]::IndexOf($lines, '@echo off')
+        $chcpIndex = [Array]::IndexOf($lines, $chcpLine)
+        $wingetIndex = [Array]::FindIndex($lines, [Predicate[string]]{ param($line) $line -match 'winget install' })
+
+        $chcpIndex | Should -BeGreaterThan $echoIndex
+        $chcpIndex | Should -BeLessThan $wingetIndex
     }
 
     It 'preserves CJK application names verbatim' {
@@ -58,7 +76,7 @@ Describe 'New-DeploymentBatchContent + Write-TextFileNoBom (batch export)' {
 
     It 'Write-TextFileNoBom round-trips CJK content as BOM-less UTF-8' {
         $cjk = -join (0x54D4, 0x54E9 | ForEach-Object { [char]$_ })
-        $expected = "@echo off`r`nchcp 65001 >nul`r`necho $cjk"
+        $expected = "@echo off`r`n`"%SystemRoot%\System32\chcp.com`" 65001 >nul`r`necho $cjk"
         $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("wgam-cjk-" + [guid]::NewGuid().ToString('N') + ".bat")
         try {
             Write-TextFileNoBom -Path $tmp -Content $expected

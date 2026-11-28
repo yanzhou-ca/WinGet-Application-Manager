@@ -6,6 +6,20 @@
     event handlers, and enters the WPF message loop. Handles document restoration
     and cleanup on window close.
 #>
+function Save-AllModifiedDocuments {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][object[]]$Documents)
+
+    foreach ($doc in $Documents) {
+        if ($doc.TabItem -and $Script:State.GUI.MainTabControl) {
+            $Script:State.GUI.MainTabControl.SelectedItem = $doc.TabItem
+        }
+        $saved = Save-MyApplicationsList -Document $doc
+        if (-not $saved) { return $false }
+    }
+    return $true
+}
+
 function Start-GUIMode {
     [CmdletBinding()]
     [OutputType([System.Boolean])]
@@ -73,16 +87,10 @@ try {
                     return
                 }
                 if ($result -eq "Yes") {
-                    foreach ($doc in $unsavedDocs) {
-                        if ($doc.TabItem) {
-                            $Script:State.GUI.MainTabControl.SelectedItem = $doc.TabItem
-                            $saved = Save-MyApplicationsList -Document $doc
-                            if (-not $saved) {
-                                Write-LogMessage "Unable to save '$($doc.DisplayName)'. Close operation cancelled." -Level Error -ShowPopup $true
-                                $_.Cancel = $true
-                                return
-                            }
-                        }
+                    if (-not (Save-AllModifiedDocuments -Documents $unsavedDocs)) {
+                        Write-LogMessage "Unable to save all modified lists. Close operation cancelled." -Level Error -ShowPopup $true
+                        $_.Cancel = $true
+                        return
                     }
                 }
             }
@@ -92,6 +100,7 @@ try {
             # an exception escaping here unwinds through ShowDialog and ends the process
             # with exit code 1 after the window had been running fine.
             Write-LogMessage "Error while handling window close: $($_.Exception.Message)" -Level Error
+            $_.Cancel = $true
         }
     })
 
@@ -130,6 +139,9 @@ try {
 
     $null = $window.ShowDialog()
 
+    if (Get-Command -Name Stop-ActiveBulkOperation -ErrorAction SilentlyContinue) {
+        Stop-ActiveBulkOperation
+    }
     Write-Debug "Window closed. Performing cleanup."
 
     foreach ($entry in @($Script:State.ActiveJobs.GetEnumerator())) {

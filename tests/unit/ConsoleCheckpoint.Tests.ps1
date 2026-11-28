@@ -18,6 +18,16 @@ Describe 'Get-ConsoleCheckpointState resume (I2)' {
         $state.PlanId | Should -Be 'NEWPLAN'
     }
 
+    It 'throws when the checkpoint cannot be written' {
+        $missingParent = Join-Path ([System.IO.Path]::GetTempPath()) ('wgam-cp-missing-' + [guid]::NewGuid().ToString('N'))
+        $checkpointPath = Join-Path $missingParent 'checkpoint.json'
+        try {
+            $state = New-ConsoleCheckpointState -OperationType 'Install' -PlanId 'P'
+            { Save-ConsoleCheckpointState -CheckpointState $state -CheckpointPath $checkpointPath } | Should -Throw
+        }
+        finally { Remove-Item -LiteralPath $missingParent -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+
     It 'loads prior results when the plan matches' {
         @{ SchemaVersion='1.1'; OperationType='Install'; PlanId='SAME'; UpdatedAtUtc=([datetime]::UtcNow).ToString('o'); Results=@(@{ PackageId='A'; Success=$true }) } |
             ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:cp -Encoding UTF8

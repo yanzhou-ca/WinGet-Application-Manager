@@ -72,6 +72,10 @@ function Start-BulkOperation {
     )
 
     try {
+        if ($Script:ActiveBulkOperation) {
+            Write-LogMessage "A bulk $($Script:ActiveBulkOperation.OperationType) operation is already in progress." -Level Warning
+            return
+        }
         $appsToAction = Get-EligibleApplicationsForOperation -Applications $Applications -OperationType $OperationType
 
         if ($appsToAction.Count -eq 0) {
@@ -95,6 +99,12 @@ function Start-BulkOperation {
             return
         }
 
+        $Script:ActiveBulkOperation = [PSCustomObject]@{
+            OperationType = $OperationType
+            StartedAtUtc = [datetime]::UtcNow.ToString('o')
+            Timer = $null
+            RunspaceInfo = $null
+        }
         Show-Progress -WithCancel
         $Script:State.CancelBulkOp = $false
         $Script:State.LastBulkFailedApplications = @()
@@ -120,6 +130,7 @@ function Start-BulkOperation {
         }
 
         $runspaceInfo = Initialize-BulkOperationRunspace -Applications $appsToAction -OperationType $OperationType -BulkProgress $bulkProgress
+        $Script:ActiveBulkOperation.RunspaceInfo = $runspaceInfo
 
         $asyncResult = $runspaceInfo.PowerShell.BeginInvoke()
 
@@ -130,6 +141,7 @@ function Start-BulkOperation {
 
         $timer = New-Object System.Windows.Threading.DispatcherTimer
         $timer.Interval = [TimeSpan]::FromMilliseconds(250)
+        $Script:ActiveBulkOperation.Timer = $timer
         # DispatcherTimer ticks do NOT capture the enclosing function's locals -- they fire after
         # Start-BulkOperation returns, in a scope where $asyncResult/$runspaceInfo/etc. are $null,
         # so the old tick's completion branch never ran (overlay hung forever, runspace leaked: A-C1).
@@ -253,6 +265,9 @@ function Start-BulkOperation {
                     $runspaceInfo.PowerShell.Dispose()
                     $runspaceInfo.Runspace.Close()
                     $runspaceInfo.Runspace.Dispose()
+                    if ($Script:ActiveBulkOperation -and $Script:ActiveBulkOperation.RunspaceInfo -eq $runspaceInfo) {
+                        $Script:ActiveBulkOperation = $null
+                    }
                 }
             }
             else {
@@ -323,6 +338,10 @@ function Start-BulkOperation {
         $timer.Start()
     }
     catch {
+        if ($Script:ActiveBulkOperation) {
+            $Script:State.CancelBulkOp = $true
+            Stop-ActiveBulkOperation
+        }
         Write-LogMessage "Error starting bulk $($OperationType): $($_.Exception.Message)" -Level Error
         Hide-Progress
         [System.Windows.MessageBox]::Show(
@@ -370,6 +389,50 @@ function ConvertTo-BulkOperationAppBag {
     }
 }
 
+function Invoke-BulkApplicationItem {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Application,
+        [Parameter(Mandatory)][ValidateSet('Install', 'Uninstall')][string]$OperationType,
+        [hashtable]$ProgressState
+    )
+
+    try {
+        $result = Invoke-ApplicationOperation -Application $Application -OperationType $OperationType -RetryCount 1 -ProgressState $ProgressState
+        if (-not $result) { throw 'Application operation returned no result.' }
+        return $result
+    }
+    catch {
+        return [PSCustomObject]@{
+            Name         = $Application.Name
+            PackageId    = $Application.PackageId
+            Operation    = $OperationType
+            Success      = $false
+            ExitCode     = -1
+            DurationMs   = 0
+            ErrorMessage = $_.Exception.Message
+        }
+    }
+}
+
+function Stop-ActiveBulkOperation {
+    [CmdletBinding()]
+    param()
+
+    $context = $Script:ActiveBulkOperation
+    if (-not $context) { return }
+    $Script:State.CancelBulkOp = $true
+    if ($context.Timer) { try { $context.Timer.Stop() } catch { Write-Debug "Bulk timer stop failed: $($_.Exception.Message)" } }
+    if ($context.RunspaceInfo) {
+        try { $context.RunspaceInfo.PowerShell.Stop() } catch { Write-Debug "Bulk PowerShell stop failed: $($_.Exception.Message)" }
+        try { $context.RunspaceInfo.PowerShell.Dispose() } catch { Write-Debug "Bulk PowerShell dispose failed: $($_.Exception.Message)" }
+        try { $context.RunspaceInfo.Runspace.Close() } catch { Write-Debug "Bulk runspace close failed: $($_.Exception.Message)" }
+        try { $context.RunspaceInfo.Runspace.Dispose() } catch { Write-Debug "Bulk runspace dispose failed: $($_.Exception.Message)" }
+    }
+    $Script:ActiveBulkOperation = $null
+    Hide-Progress
+}
+
 function Initialize-BulkOperationRunspace {
     [CmdletBinding()]
     param(
@@ -392,7 +455,8 @@ function Initialize-BulkOperationRunspace {
     $runspaceModuleFiles = @(
         "Core/Types.ps1", "Core/State.ps1", "Observability/Observability.ps1",
         "Core/Utilities.ps1", "Core/Config.ps1", "Infra/Parser.ps1",
-        "Infra/WinGet.ps1", "App/Services.ps1", "App/Database.ps1", "App/Security.ps1"
+        "Infra/WinGet.ps1", "Infra/RepairEngine.ps1", "App/Services.ps1", "App/Database.ps1", "App/Security.ps1",
+        "UI/Handlers/BulkOperations.ps1"
     )
     $initPs = [powershell]::Create()
     $initPs.Runspace = $runspace
@@ -453,7 +517,7 @@ function Initialize-BulkOperationRunspace {
             $ProgressRef.Phase = "Running"
             $ProgressRef.LastMessage = "$actionVerb '$($app.Name)' ($current/$total)..."
 
-            $commandResult = Invoke-ApplicationOperation -Application $app -OperationType $OperationType -RetryCount 1 -ProgressState $ProgressRef
+            $commandResult = Invoke-BulkApplicationItem -Application $app -OperationType $OperationType -ProgressState $ProgressRef
 
             if ($commandResult.Success) { $results.Success++ } else { $results.Failed++ }
 
@@ -499,63 +563,94 @@ function Initialize-BulkOperationRunspace {
 .PARAMETER IncludePinned
     Reserved for future use to include pinned applications in upgrade.
 #>
-function Invoke-BulkUpgradeAll {
+function Invoke-BulkUpgradeAllWithUpdates {
     [CmdletBinding()]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'IncludePinned')]
-    param(
-        [switch]$IncludePinned
-    )
+    param([Parameter(Mandatory)]$Updates)
 
     try {
-        $updates = Get-AvailableUpdates
-        if ($updates.Count -eq 0) {
-            [System.Windows.MessageBox]::Show(
-                "No updates available.",
-                "No Updates", "OK", "Information"
-            )
+        if ($null -eq $Updates) {
+            [System.Windows.MessageBox]::Show("Unable to check for updates. Please try again.", "Update Check Failed", "OK", "Warning")
+            return
+        }
+        if ($Updates.Count -eq 0) {
+            [System.Windows.MessageBox]::Show("No updates available.", "No Updates", "OK", "Information")
             return
         }
 
-        $confirmMsg = "A total of $($updates.Count) package(s) have updates available.`n`nDo you want to upgrade all of them now?"
-        $result = [System.Windows.MessageBox]::Show(
-            $confirmMsg,
-            "Confirm Upgrade All",
-            "YesNo",
-            "Question"
-        )
-
+        $confirmMsg = "A total of $($Updates.Count) package(s) have updates available.`n`nDo you want to upgrade all of them now?"
+        $result = [System.Windows.MessageBox]::Show($confirmMsg, "Confirm Upgrade All", "YesNo", "Question")
         if ($result -ne "Yes") {
             Write-LogMessage "Bulk upgrade cancelled by user" -Level Info
             return
         }
-# Run upgrade through the same async Start-BulkOperation pipeline
-        # that install uses, which avoids freezing the UI.
-        $upgradeApps = @(Get-UpgradeTargetApps -Updates $updates -AllApplications $Script:State.AllApplications)
 
+        $upgradeApps = @(Get-UpgradeTargetApps -Updates $Updates -AllApplications $Script:State.AllApplications)
         if ($upgradeApps.Count -eq 0) {
             Write-LogMessage "No upgradable applications found." -Level Info
             return
         }
-# Run preflight checks before bulk upgrade (was missing)
         $preflight = Test-DeploymentPreflight -Applications $upgradeApps -OperationType "Install"
         if (-not (Confirm-DeploymentPreflight -PreflightResult $preflight)) {
             $failureMsg = "Upgrade cannot proceed due to the following:`n`n"
-            foreach ($err in $preflight.Errors) {
-                $failureMsg += "  - $err`n"
-            }
+            foreach ($err in $preflight.Errors) { $failureMsg += "  - $err`n" }
             [System.Windows.MessageBox]::Show($failureMsg, "Preflight Check Failed", "OK", "Warning")
             return
         }
-
         Start-BulkOperation -Applications $upgradeApps -OperationType "Install"
-
     }
     catch {
         Write-LogMessage "Error during bulk upgrade: $($_.Exception.Message)" -Level Error
         Hide-Progress
-        [System.Windows.MessageBox]::Show(
-            "Bulk upgrade failed.`n`n$($_.Exception.Message)",
-            "Error", "OK", "Error"
-        )
+        [System.Windows.MessageBox]::Show("Bulk upgrade failed.`n`n$($_.Exception.Message)", "Error", "OK", "Error")
+    }
+}
+
+function Invoke-BulkUpgradeAll {
+    [CmdletBinding()]
+    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSReviewUnusedParameter', 'IncludePinned')]
+    param([switch]$IncludePinned)
+
+    try {
+        $moduleRoot = Get-BackgroundModuleRootAbsolute
+        $job = Start-Job -ScriptBlock {
+            param($ModuleRoot)
+            foreach ($module in @(
+                'Core/Types.ps1','Core/State.ps1','Observability/Observability.ps1','Core/Utilities.ps1',
+                'Core/Config.ps1','Infra/Parser.ps1','Infra/WinGet.ps1','App/Services.ps1','App/Database.ps1','App/Security.ps1'
+            )) {
+                . (Join-Path $ModuleRoot $module)
+            }
+            $updates = Get-AvailableUpdates
+            return [pscustomobject]@{ Success = $null -ne $updates; Updates = $updates }
+        } -ArgumentList $moduleRoot
+        Register-UiBackgroundJob -Job $job -Name 'UpgradeAllCheck' | Out-Null
+        $timer = New-Object System.Windows.Threading.DispatcherTimer
+        $timer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $timer.Tag = [pscustomobject]@{ Job = $job }
+        $timer.Add_Tick({
+            $context = $this.Tag
+            if ($context.Job.State -notin @('Completed','Failed','Stopped')) { return }
+            $this.Stop()
+            try {
+                $payload = Receive-Job -Job $context.Job -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($payload -and $payload.Success) {
+                    Invoke-BulkUpgradeAllWithUpdates -Updates $payload.Updates
+                }
+                else {
+                    [System.Windows.MessageBox]::Show("Unable to check for updates. Please try again.", "Update Check Failed", "OK", "Warning")
+                }
+            }
+            catch {
+                Write-LogMessage "Upgrade check failed: $($_.Exception.Message)" -Level Error
+            }
+            finally {
+                Unregister-UiBackgroundJob -Job $context.Job
+                Remove-Job -Job $context.Job -Force -ErrorAction SilentlyContinue
+            }
+        })
+        $timer.Start()
+    }
+    catch {
+        Write-LogMessage "Unable to start upgrade check: $($_.Exception.Message)" -Level Error
     }
 }

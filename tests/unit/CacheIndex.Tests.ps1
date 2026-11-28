@@ -13,13 +13,19 @@ Describe 'Get-CacheIndex normalization (C1)' {
         Test-Path (Get-PackageCacheRoot) | Should -Be $true
     }
 
-    It 'returns Entries and Versions as hashtables so dynamic key-add works' {
+    It 'drops missing installers and returns recovered Entries and Versions as hashtables' {
+        $cacheRoot = Get-PackageCacheRoot
         $indexPath = Get-CacheIndexPath
-        New-Item -ItemType Directory -Path (Split-Path $indexPath) -Force | Out-Null
-        @{ Version = 1; Entries = @{ 'A.Pkg' = @{ LatestVersion = '1'; Versions = @{ '1' = @{ InstallerPath = 'A/1/a.exe' } } } } } |
-            ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $indexPath -Encoding UTF8
+        $installerPath = Join-Path $cacheRoot 'A.Pkg\1\a.exe'
+        [void][System.IO.Directory]::CreateDirectory((Split-Path -Parent $installerPath))
+        [System.IO.File]::WriteAllText($installerPath, 'verified fake installer')
+        @{ Version = 1; Entries = @{
+            'A.Pkg' = @{ LatestVersion = '1'; Versions = @{ '1' = @{ InstallerPath = 'A/1/a.exe' } } }
+            'Missing.Pkg' = @{ LatestVersion = '1'; Versions = @{ '1' = @{ InstallerPath = 'Missing/1/missing.exe'; SHA256 = ('0' * 64) } } }
+        } } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $indexPath -Encoding UTF8
 
         $index = Get-CacheIndex
+        $index.Entries.ContainsKey('Missing.Pkg') | Should -BeFalse
         $index.Entries                   | Should -BeOfType ([hashtable])
         $index.Entries['A.Pkg'].Versions | Should -BeOfType ([hashtable])
 

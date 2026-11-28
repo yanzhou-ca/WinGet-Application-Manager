@@ -13,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 $script:ExitCode = 0
 
 # Every path below is relative to the repository root, whatever the caller's working directory is.
-Set-Location -LiteralPath (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+Set-Location -LiteralPath (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $script:DetailedOutput = [bool]($PSBoundParameters.ContainsKey('Verbose') -and $PSBoundParameters['Verbose'])
 
 if ([string]::IsNullOrWhiteSpace($TestResultOutputPath)) {
@@ -199,7 +199,7 @@ if (-not $SkipFormatCheck) {
         Import-Module PSScriptAnalyzer -ErrorAction Stop
         Write-Host "Running PSScriptAnalyzer..."
 
-        $saResults = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1 -ErrorAction SilentlyContinue)
+        $saResults = @(Invoke-ScriptAnalyzer -Path . -Recurse -Settings .\PSScriptAnalyzerSettings.psd1 -ErrorAction Stop)
         $saErrors = @($saResults | Where-Object { $_.Severity -eq 'Error' })
 
         if ($saResults.Count -gt 0) {
@@ -213,13 +213,20 @@ if (-not $SkipFormatCheck) {
             Write-Success "No Script Analyzer issues found"
         }
 
-        # Warnings stay advisory; an Error-severity finding fails the validation.
-        if ($saErrors.Count -gt 0) {
-            Write-Failure "$($saErrors.Count) Script Analyzer finding(s) of Error severity"
+        $blockingRules = @(
+            'PSAvoidUsingInvokeExpression', 'PSAvoidUsingPlainTextForPassword',
+            'PSAvoidUsingUsernameAndPasswordParams', 'PSAvoidUsingConvertToSecureStringWithPlainText',
+            'PSAvoidUsingComputerNameHardcoded', 'PSAvoidUsingDeprecatedExtensionMethods'
+        )
+        $blockingWarnings = @($saResults | Where-Object {
+            $_.Severity -ne 'Error' -and $_.RuleName -in $blockingRules
+        })
+        if ($saErrors.Count -gt 0 -or $blockingWarnings.Count -gt 0) {
+            Write-Failure "$($saErrors.Count) Error finding(s) and $($blockingWarnings.Count) security/dangerous warning(s) must be resolved"
         }
     }
     catch {
-        Write-WarningMsg "PSScriptAnalyzer not available, skipping"
+        Write-Failure "PSScriptAnalyzer failed: $($_.Exception.Message)"
     }
 }
 
@@ -248,7 +255,10 @@ if (-not $SkipTests) {
             Write-Host "Writing Pester results to: $TestResultOutputPath"
             $result = Invoke-Pester -Configuration $config
 
-            if ($result.FailedCount -gt 0 -or $result.FailedContainersCount -gt 0) {
+            if ($result.TotalCount -eq 0 -or $result.PassedCount -eq 0) {
+                Write-Failure 'No tests passed; an empty or fully skipped suite cannot validate the repository.'
+            }
+            elseif ($result.FailedCount -gt 0 -or $result.FailedContainersCount -gt 0) {
                 Write-Failure "Tests failed: $($result.FailedCount) of $($result.TotalCount) (failed containers: $($result.FailedContainersCount))"
             } else {
                 Write-Success "All $($result.TotalCount) tests passed"

@@ -1,7 +1,36 @@
 <#
 .SYNOPSIS
-    Resolves a user-supplied file path through the application safe path policy.
+    Validates a free-form WinGet option value before it becomes a command argument.
 #>
+function Test-WinGetOptionValue {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param(
+        [AllowNull()][AllowEmptyString()][string]$Value,
+        [Parameter(Mandatory)][string]$Description
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
+
+    $trimmed = $Value.Trim()
+    if ($trimmed.StartsWith('-')) { return $false }
+
+    # Values are passed as individual ProcessStartInfo arguments, not through a shell. Reject
+    # controls and bidi/line separators that can spoof logs or inject extra logical lines while
+    # retaining URL punctuation, HTTP header syntax, Unicode names, and version ranges.
+    foreach ($character in $Value.ToCharArray()) {
+        $code = [int]$character
+        if ([char]::IsControl($character) -or
+            $code -eq 0x2028 -or $code -eq 0x2029 -or
+            ($code -ge 0x202A -and $code -le 0x202E) -or
+            ($code -ge 0x2066 -and $code -le 0x2069)) {
+            return $false
+        }
+    }
+
+    return $true
+}
+
 function Resolve-ApplicationInputPath {
     [CmdletBinding()]
     [OutputType([System.String])]
@@ -57,7 +86,7 @@ function Get-InstalledApplication {
                     # Mutex timeout - use existing cache or empty
                     $updateCandidates = if ($Script:State._CachedUpdateCandidates) {
                         $Script:State._CachedUpdateCandidates.Data
-                    } else { @{} }
+                    } else { $null }
                 }
             }
             finally {
@@ -67,7 +96,7 @@ function Get-InstalledApplication {
                 if ($cacheMutex) { $cacheMutex.Dispose() }
             }
 
-            if ($updateCandidates.Count -gt 0) {
+            if ($null -ne $updateCandidates) {
                 $setCachedAppProperty = {
                     param(
                         [Parameter(Mandatory)]$Application,
@@ -88,6 +117,11 @@ function Get-InstalledApplication {
                         & $setCachedAppProperty -Application $app -PropertyName 'HasUpdate' -Value $true
                         & $setCachedAppProperty -Application $app -PropertyName 'AvailableVersion' -Value $updateCandidates[$app.PackageId]
                         & $setCachedAppProperty -Application $app -PropertyName 'StateLabel' -Value 'Update Available'
+                    }
+                    else {
+                        & $setCachedAppProperty -Application $app -PropertyName 'HasUpdate' -Value $false
+                        & $setCachedAppProperty -Application $app -PropertyName 'AvailableVersion' -Value $app.CurrentVersion
+                        & $setCachedAppProperty -Application $app -PropertyName 'StateLabel' -Value 'Installed'
                     }
                 }
             }
@@ -157,7 +191,7 @@ function Get-AvailableUpdates {
                 return @{}
             }
             Write-LogMessage "Failed to check for updates." -Level Error
-            return @{}
+            return $null
         }
 
         $parsedUpdates = $query.Rows
@@ -197,7 +231,7 @@ function Get-AvailableUpdates {
     }
     catch {
         Write-LogMessage "Error checking for updates: $($_.Exception.Message)" -Level Error
-        return @{}
+        return $null
     }
 
 }
@@ -225,6 +259,11 @@ function Search-WinGetApplications {
     )
 
     try {
+        if (-not (Test-WinGetOptionValue -Value $SearchTerm -Description 'Search term')) {
+            Write-LogMessage "Search term must be non-empty and cannot begin with a dash." -Level Error
+            return $null
+        }
+
         Write-LogMessage "Searching for '$SearchTerm' via WinGet..." -Level Info
 
         # Limit search results to prevent UI slowdown with very large result sets.
@@ -248,10 +287,12 @@ function Search-WinGetApplications {
         if (-not $query.Success) {
             if ($query.NoResults) {
                 Write-LogMessage "No applications found matching '$SearchTerm'." -Level Info
-                return @()
+                # Unary comma preserves an explicit empty array in Windows PowerShell; plain @()
+                # is emitted as zero pipeline objects and assignment observes $null.
+                return ,@()
             }
             Write-LogMessage "Search failed: $($query.ErrorMessage)" -Level Error
-            return @()
+            return $null
         }
 
         $parsedApps = @($query.Rows)
@@ -263,7 +304,7 @@ function Search-WinGetApplications {
         # If offset exceeds total, return empty with metadata
         if ($Offset -ge $totalResults) {
             Write-LogMessage "Search pagination: offset $Offset exceeds total results $totalResults." -Level Info
-            return @()
+            return ,@()
         }
 
         $pagedApps = @($parsedApps | Select-Object -Skip $Offset -First $MaxResults)
@@ -316,11 +357,14 @@ function Search-WinGetApplications {
         }
 
         Write-LogMessage "Found $($applications.Count) search results for '$SearchTerm'." -Level Success
+        if ($applications.Count -eq 0) {
+            return ,@()
+        }
         return $applications.ToArray()
     }
     catch {
         Write-LogMessage "Error searching applications: $($_.Exception.Message)" -Level Error
-        return @()
+        return $null
     }
 
 }
@@ -375,6 +419,10 @@ function Get-ApplicationOperationArguments {
         [Parameter(Mandatory)][ValidateSet("Install", "Uninstall")][string]$OperationType
     )
 
+    if (-not (Test-WinGetOptionValue -Value ([string]$Application.PackageId) -Description 'Package ID')) {
+        throw 'Package ID must be non-empty and cannot begin with a dash.'
+    }
+
     $operationArgs = [System.Collections.Generic.List[string]]::new()
 
     $isUpgrade = $Application.IsInstalled -and $Application.HasUpdate
@@ -388,22 +436,55 @@ function Get-ApplicationOperationArguments {
     $operationArgs.Add($Application.PackageId)
     $operationArgs.Add('--exact')
 
+    $source = [string]$Application.Source
+    if ([string]::IsNullOrWhiteSpace($source) -or $source.Trim().Equals('unknown', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $source = 'winget'
+    }
+    if (-not (Test-WinGetOptionValue -Value $source -Description 'Source')) {
+        throw 'Source cannot begin with a dash.'
+    }
+    $operationArgs.Add('--source')
+    $operationArgs.Add($source.Trim())
+
     if ($OperationType -eq 'Install') {
+        foreach ($versionProperty in @('DesiredVersion', 'PinnedVersion')) {
+            if ($Application.PSObject.Properties[$versionProperty] -and
+                -not [string]::IsNullOrEmpty([string]$Application.$versionProperty) -and
+                -not (Test-WinGetOptionValue -Value ([string]$Application.$versionProperty) -Description $versionProperty)) {
+                throw "$versionProperty cannot begin with a dash or contain unsafe characters."
+            }
+        }
+
         $versionToUse = $null
-        # A bulk-operation runspace has its own, empty pin registry, so the main runspace sends each
-        # app's pinned version along as PinnedVersion; in-process callers consult the registry directly.
-        if ($Application.PSObject.Properties['PinnedVersion'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.PinnedVersion)) {
-            $versionToUse = ([string]$Application.PinnedVersion).Trim()
+        $registryPinFound = $false
+        # The registry wins even when a bulk bag carries a stale PinnedVersion or DesiredVersion.
+        # Worker runspaces normally have an empty registry, so their carried pin remains the fallback.
+        if ($Script:State -and $Script:State.PinRegistry) {
+            foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
+                if ([string]$pinKey -eq [string]$Application.PackageId) {
+                    $registryPinFound = $true
+                    $versionToUse = [string]$Script:State.PinRegistry[$pinKey]
+                    break
+                }
+            }
         }
-        elseif (Get-Command -Name Get-PinnedVersion -ErrorAction SilentlyContinue) {
-            $versionToUse = Get-PinnedVersion -PackageId $Application.PackageId
-        }
-        if ([string]::IsNullOrWhiteSpace($versionToUse) -and -not [string]::IsNullOrWhiteSpace($Application.DesiredVersion)) {
-            $versionToUse = $Application.DesiredVersion.Trim()
+        if (-not $registryPinFound) {
+            if ($Application.PSObject.Properties['PinnedVersion'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.PinnedVersion)) {
+                $versionToUse = ([string]$Application.PinnedVersion).Trim()
+            }
+            elseif (Get-Command -Name Get-PinnedVersion -ErrorAction SilentlyContinue) {
+                $versionToUse = Get-PinnedVersion -PackageId $Application.PackageId
+            }
+            if ([string]::IsNullOrWhiteSpace($versionToUse) -and -not [string]::IsNullOrWhiteSpace([string]$Application.DesiredVersion)) {
+                $versionToUse = ([string]$Application.DesiredVersion).Trim()
+            }
         }
         if (-not [string]::IsNullOrWhiteSpace($versionToUse)) {
+            if (-not (Test-WinGetOptionValue -Value $versionToUse -Description 'Version')) {
+                throw 'Version cannot begin with a dash or contain unsafe characters.'
+            }
             $operationArgs.Add('--version')
-            $operationArgs.Add($versionToUse)
+            $operationArgs.Add($versionToUse.Trim())
         }
     }
 
@@ -447,6 +528,7 @@ function Invoke-ApplicationOperation {
     $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $installTimeout -RetryCount $RetryCount -RetryDelaySeconds 2 -ProgressState $ProgressState
     $stopwatch.Stop()
+    $resultOperation = $OperationType
 
     $allowRepairFallback = $false
     if (Get-Command -Name Get-DeploymentPolicy -ErrorAction SilentlyContinue) {
@@ -469,14 +551,15 @@ function Invoke-ApplicationOperation {
 
             if ($Application.HasUpdate -and $Application.IsInstalled) {
                 Write-Debug 'Using upgrade command after repair'
-                $retryArgs = Get-WinGetArguments -BaseArgs @('upgrade', '--id', $Application.PackageId, '--exact', '--silent', '--disable-interactivity') -CommandName 'upgrade'
                 $performedOperation = 'Upgrade'
+                $resultOperation = 'Upgrade'
             }
 
             $stopwatch.Restart()
             $retryResult = Invoke-WinGetCommand -Arguments $retryArgs -TimeoutSeconds $installTimeout -RetryCount 0 -ProgressState $ProgressState
             $stopwatch.Stop()
 
+            $result = $retryResult
             if ($retryResult.Success) {
                 Write-LogMessage ('Repair succeeded - ' + $Application.Name + ' is now installed.') -Level Success
                 return [PSCustomObject]@{
@@ -496,7 +579,7 @@ function Invoke-ApplicationOperation {
     return [PSCustomObject]@{
         Name         = $Application.Name
         PackageId    = $Application.PackageId
-        Operation    = $OperationType
+        Operation    = $resultOperation
         Success      = [bool]$result.Success
         ExitCode     = $result.ExitCode
         DurationMs   = $stopwatch.ElapsedMilliseconds
@@ -526,6 +609,18 @@ function Get-ApplicationDetails {
     )
 
     try {
+        if (-not (Test-WinGetOptionValue -Value $PackageId -Description 'Package ID')) {
+            throw 'Package ID cannot begin with a dash or contain unsafe characters.'
+        }
+        if (-not [string]::IsNullOrEmpty($Version) -and
+            -not (Test-WinGetOptionValue -Value $Version -Description 'Version')) {
+            throw 'Version cannot begin with a dash or contain unsafe characters.'
+        }
+        if (-not [string]::IsNullOrEmpty($Source) -and
+            -not (Test-WinGetOptionValue -Value $Source -Description 'Source')) {
+            throw 'Source cannot begin with a dash or contain unsafe characters.'
+        }
+
         Write-Debug "Getting details for package: $PackageId"
         $wingetArgs = @('show', '--id', $PackageId, '--exact')
 
@@ -677,6 +772,14 @@ function Get-ApplicationVersions {
     )
 
     try {
+        if (-not (Test-WinGetOptionValue -Value $PackageId -Description 'Package ID')) {
+            throw 'Package ID cannot begin with a dash or contain unsafe characters.'
+        }
+        if (-not [string]::IsNullOrEmpty($Source) -and
+            -not (Test-WinGetOptionValue -Value $Source -Description 'Source')) {
+            throw 'Source cannot begin with a dash or contain unsafe characters.'
+        }
+
         $wingetArgs = @('show', '--id', $PackageId, '--exact', '--versions')
 
         if (-not [string]::IsNullOrWhiteSpace($Source)) {
@@ -721,7 +824,7 @@ function Get-ApplicationVersions {
 function Get-WinGetSources {
     [CmdletBinding()]
     [OutputType([System.Object[]])]
-    param()
+    param([switch]$ThrowOnError)
 
     try {
         Write-Debug "Listing WinGet sources"
@@ -730,6 +833,7 @@ function Get-WinGetSources {
         if (-not $query.Success) {
             $errMsg = "Failed to list sources: $($query.ErrorMessage)"
             Write-LogMessage -Message $errMsg -Level Error
+            if ($ThrowOnError) { throw $errMsg }
             return @()
         }
 
@@ -765,6 +869,7 @@ function Get-WinGetSources {
     }
     catch {
         Write-LogMessage "Error listing WinGet sources: $($_.Exception.Message)" -Level Error
+        if ($ThrowOnError) { throw }
         return @()
     }
 }
@@ -785,10 +890,14 @@ function Update-WinGetSource {
     )
 
     try {
+        if ($null -ne $Name -and $Name -ne '' -and
+            -not (Test-WinGetOptionValue -Value $Name -Description 'Source name')) {
+            throw 'Source name cannot be blank or begin with a dash.'
+        }
         $wingetArgs = if ([string]::IsNullOrWhiteSpace($Name)) {
             @('source', 'update')
         } else {
-            @('source', 'update', '--name', $Name)
+            @('source', 'update', '--name', $Name.Trim())
         }
 
         $sourceDesc = if ($Name) { " ($Name)" } else { "" }
@@ -826,6 +935,9 @@ function Get-WinGetSourceDetails {
     )
 
     try {
+        if (-not (Test-WinGetOptionValue -Value $Name -Description 'Source name')) {
+            throw 'Source name cannot begin with a dash or contain unsafe characters.'
+        }
         $wingetArgs = @('source', 'list', '--name', $Name)
         $query = Invoke-WinGetQuery -BaseArgs $wingetArgs -CommandName 'source' -TimeoutKey 'WinGetList' -RetryCount 1
 
@@ -853,8 +965,8 @@ function Get-WinGetSourceDetails {
                 'Trust Level' { $source.TrustLevel = $value }
                 'Explicit' { $source.Explicit = $value -eq 'True' }
                 'Updated' {
-                    $parsed = [datetime]::TryParse($value, [ref]([datetime]::Now))
-                    if ($parsed) { $source.Updated = $parsed }
+                    $parsedDate = [datetime]::MinValue
+                    if ([datetime]::TryParse($value, [ref]$parsedDate)) { $source.Updated = $parsedDate }
                 }
             }
         }
@@ -902,6 +1014,22 @@ function Save-ApplicationInstaller {
     )
 
     try {
+        $optionValues = [ordered]@{
+            'Package ID'    = [string]$Application.PackageId
+            Version         = $Version
+            Architecture    = $Architecture
+            Scope           = $Scope
+            InstallerType   = $InstallerType
+            Destination     = $Destination
+        }
+        foreach ($optionName in $optionValues.Keys) {
+            $optionValue = [string]$optionValues[$optionName]
+            if (-not [string]::IsNullOrEmpty($optionValue) -and
+                -not (Test-WinGetOptionValue -Value $optionValue -Description $optionName)) {
+                throw "$optionName cannot begin with a dash or contain unsafe characters."
+            }
+        }
+
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('download')
         $wingetArgs.Add('--id')
@@ -1012,6 +1140,10 @@ function Export-WinGetNativeFormat {
         if (Get-Command Test-SafePathPolicy -ErrorAction SilentlyContinue) {
             $FilePath = Test-SafePathPolicy -Path $FilePath -AllowNonExisting
         }
+        if (-not [string]::IsNullOrWhiteSpace($Source) -and
+            -not (Test-WinGetOptionValue -Value $Source -Description 'Source')) {
+            throw 'Source cannot begin with a dash or contain unsafe characters.'
+        }
 
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('export')
@@ -1094,12 +1226,11 @@ function Import-WinGetPackages {
         [Parameter(Mandatory)][string]$FilePath
     )
 
+    $tempImportPath = $null
+    $packageCount = 0
     try {
-        if (Get-Command Test-SafePathPolicy -ErrorAction SilentlyContinue) {
-            $FilePath = Test-SafePathPolicy -Path $FilePath -AllowNonExisting
-        }
-
-        if (-not (Test-Path -LiteralPath $FilePath)) {
+        $FilePath = Resolve-ApplicationInputPath -Path $FilePath -AllowNonExisting
+        if (-not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
             Write-LogMessage "Import file not found: '$FilePath'" -Level Error
             return [PSCustomObject]@{
                 Success = $false
@@ -1111,10 +1242,236 @@ function Import-WinGetPackages {
             }
         }
 
-        $packageCount = Get-WinGetImportPackageCount -FilePath $FilePath
-        $wingetArgs = @('import', '--import-file', $FilePath)
+        # Take one snapshot and never reopen the user's path. Everything validated below, including
+        # the file handed to winget, is derived from these bytes.
+        $importBytes = [System.IO.File]::ReadAllBytes($FilePath)
+        $importContent = [System.Text.UTF8Encoding]::new($false, $true).GetString($importBytes).TrimStart([char]0xFEFF)
+        $importManifest = $importContent | ConvertFrom-Json -ErrorAction Stop
+        $importApplications = [System.Collections.Generic.List[ApplicationInfo]]::new()
+        $importErrors = [System.Collections.Generic.List[string]]::new()
+        $sourceGroups = @()
 
-        Write-LogMessage "Importing packages from '$FilePath'..." -Level Info
+        function Resolve-ImportField {
+            param(
+                [object]$Object,
+                [string]$Alias,
+                [string]$Canonical,
+                [string]$Label,
+                [string]$Default = ''
+            )
+            $aliasProperty = $Object.PSObject.Properties[$Alias]
+            $canonicalProperty = $null
+            if ($Canonical) {
+                $canonicalObject = $Object
+                $propertyPath = $Canonical.Split('.')
+                for ($pathIndex = 0; $pathIndex -lt $propertyPath.Count - 1; $pathIndex++) {
+                    $pathProperty = $canonicalObject.PSObject.Properties[$propertyPath[$pathIndex]]
+                    if (-not $pathProperty) { $canonicalObject = $null; break }
+                    $canonicalObject = $pathProperty.Value
+                }
+                if ($null -ne $canonicalObject) {
+                    $canonicalProperty = $canonicalObject.PSObject.Properties[$propertyPath[-1]]
+                }
+            }
+            $aliasValue = $null
+            $canonicalValue = $null
+            if ($aliasProperty) {
+                if ($aliasProperty.Value -isnot [string]) {
+                    [void]$importErrors.Add("Invalid $Label in import file: expected a string.")
+                    return $null
+                }
+                $aliasValue = $aliasProperty.Value.Trim()
+            }
+            if ($canonicalProperty) {
+                if ($canonicalProperty.Value -isnot [string]) {
+                    [void]$importErrors.Add("Invalid $Label in import file: expected a string.")
+                    return $null
+                }
+                $canonicalValue = $canonicalProperty.Value.Trim()
+            }
+            if ($null -ne $aliasValue -and $null -ne $canonicalValue -and
+                -not $aliasValue.Equals($canonicalValue, [System.StringComparison]::OrdinalIgnoreCase)) {
+                [void]$importErrors.Add("Conflicting $Label alias and canonical values in import file: '$aliasValue' and '$canonicalValue'.")
+                return $null
+            }
+            if ($null -ne $canonicalValue) { return $canonicalValue }
+            if ($null -ne $aliasValue) { return $aliasValue }
+            return $Default
+        }
+
+        if ($null -eq $importManifest -or $importManifest -isnot [System.Management.Automation.PSCustomObject]) {
+            throw 'Import file must contain a JSON object.'
+        }
+        $hasSources = $importManifest.PSObject.Properties['Sources'] -and $null -ne $importManifest.Sources
+        $hasPackages = $importManifest.PSObject.Properties['Packages'] -and $null -ne $importManifest.Packages
+        if ($hasSources -and $hasPackages) {
+            [void]$importErrors.Add('Import file cannot contain both Sources and Packages schemas.')
+        }
+        elseif ($hasSources) {
+            if ($importManifest.Sources -isnot [System.Collections.IList]) {
+                [void]$importErrors.Add('Import Sources must be an array.')
+            }
+            else {
+                $sourceGroups = @($importManifest.Sources)
+            }
+        }
+        elseif ($hasPackages) {
+            if ($importManifest.Packages -isnot [System.Collections.IList]) {
+                [void]$importErrors.Add('Import Packages must be an array.')
+            }
+            else {
+                $sourceGroups = @([PSCustomObject]@{ Packages = $importManifest.Packages })
+            }
+        }
+        else {
+            [void]$importErrors.Add('Import file must contain a Sources or Packages array.')
+        }
+
+        foreach ($group in $sourceGroups) {
+            if ($null -eq $group -or $group -isnot [System.Management.Automation.PSCustomObject]) {
+                [void]$importErrors.Add('Each import source group must be an object.')
+                continue
+            }
+            $groupPackages = $group.PSObject.Properties['Packages']
+            if (-not $groupPackages -or $null -eq $group.Packages -or $group.Packages -isnot [System.Collections.IList]) {
+                [void]$importErrors.Add('Each import source group must contain a Packages array.')
+                continue
+            }
+            $packageCount += @($group.Packages).Count
+
+            $groupSource = 'winget'
+            $groupSourceExplicit = $false
+            $sourceDetailsProperty = $group.PSObject.Properties['SourceDetails']
+            if ($sourceDetailsProperty) {
+                if ($null -eq $group.SourceDetails -or $group.SourceDetails -isnot [System.Management.Automation.PSCustomObject]) {
+                    [void]$importErrors.Add('SourceDetails must be an object.')
+                    continue
+                }
+                if ($group.SourceDetails.PSObject.Properties['Name']) { $groupSourceExplicit = $true }
+            }
+            if ($group.PSObject.Properties['Source']) { $groupSourceExplicit = $true }
+            if ($sourceDetailsProperty -and -not $group.SourceDetails.PSObject.Properties['Name'] -and -not $group.PSObject.Properties['Source']) {
+                [void]$importErrors.Add('Canonical SourceDetails.Name is required when SourceDetails is present.')
+                continue
+            }
+            $groupSource = Resolve-ImportField -Object $group -Alias 'Source' -Canonical 'SourceDetails.Name' -Label 'source' -Default 'winget'
+            if ($null -eq $groupSource) { continue }
+            if ($groupSource -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') {
+                [void]$importErrors.Add("Invalid source in import file: '$groupSource'.")
+                continue
+            }
+
+            foreach ($package in @($group.Packages)) {
+                if ($null -eq $package -or $package -isnot [System.Management.Automation.PSCustomObject]) {
+                    [void]$importErrors.Add('Each import package must be an object.')
+                    continue
+                }
+                $packageId = Resolve-ImportField -Object $package -Alias 'PackageId' -Canonical 'PackageIdentifier' -Label 'package identifier'
+                if ($null -eq $packageId) { continue }
+                if (-not (Test-ValidWinGetPackage -PackageId $packageId -Source $groupSource)) {
+                    [void]$importErrors.Add("Invalid package ID in import file: '$packageId'.")
+                    continue
+                }
+
+                $packageSource = Resolve-ImportField -Object $package -Alias 'Source' -Label 'source' -Default $groupSource
+                if ($null -eq $packageSource) { continue }
+                if ($groupSourceExplicit -and $package.PSObject.Properties['Source'] -and
+                    -not $packageSource.Equals($groupSource, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    [void]$importErrors.Add("Conflicting source values in import file: '$groupSource' and '$packageSource'.")
+                    continue
+                }
+                if ($packageSource -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') {
+                    [void]$importErrors.Add("Invalid source in import file: '$packageSource'.")
+                    continue
+                }
+
+                $version = ''
+                if ($package.PSObject.Properties['Version']) {
+                    if ($package.Version -isnot [string] -or
+                        $package.Version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*\z') {
+                        [void]$importErrors.Add("Invalid version in import file for package '$packageId'.")
+                        continue
+                    }
+                    $version = $package.Version.Trim()
+                }
+
+                $app = [ApplicationInfo]::new($packageId, $packageId)
+                $app.Source = $packageSource
+                $app.DesiredVersion = $version
+                $importApplications.Add($app)
+            }
+        }
+
+        $operationPreflight = Test-DeploymentOperationPreflight -OperationType Import
+        $packagePreflight = $null
+        if ($importApplications.Count -gt 0) {
+            $packagePreflight = Test-DeploymentPreflight -Applications $importApplications.ToArray() -OperationType Install
+        }
+        $preflightErrors = @($operationPreflight.Errors) + @($importErrors)
+        if ($packagePreflight) { $preflightErrors += @($packagePreflight.Errors) }
+        if (-not $operationPreflight.Passed -or $preflightErrors.Count -gt 0) {
+            $message = $preflightErrors -join ' '
+            Write-LogMessage "Import blocked by deployment policy: $message" -Level Error
+            return [PSCustomObject]@{
+                Success = $false
+                ExitCode = -1
+                InstalledCount = 0
+                FailedCount = $packageCount
+                Output = ''
+                ErrorMessage = $message
+            }
+        }
+
+        # Emit only canonical schema 2.0 fields, grouped by source. No alias or unvalidated field
+        # from the input can reach winget.
+        $packagesBySource = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $sourceOrder = [System.Collections.Generic.List[string]]::new()
+        foreach ($app in $importApplications) {
+            if (-not $packagesBySource.ContainsKey($app.Source)) {
+                $packagesBySource[$app.Source] = [System.Collections.Generic.List[object]]::new()
+                $sourceOrder.Add($app.Source)
+            }
+            $canonicalPackage = [ordered]@{ PackageIdentifier = $app.PackageId }
+            $canonicalVersion = [string]$app.DesiredVersion
+            if ($Script:State -and $Script:State.PinRegistry) {
+                foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
+                    if ([string]$pinKey -eq [string]$app.PackageId) {
+                        $registryVersion = [string]$Script:State.PinRegistry[$pinKey]
+                        if (-not [string]::IsNullOrWhiteSpace($registryVersion)) {
+                            $canonicalVersion = $registryVersion.Trim()
+                        }
+                        break
+                    }
+                }
+            }
+            if (-not [string]::IsNullOrWhiteSpace($canonicalVersion)) {
+                $canonicalPackage['Version'] = $canonicalVersion
+            }
+            $packagesBySource[$app.Source].Add($canonicalPackage)
+        }
+        $canonicalSources = foreach ($sourceName in $sourceOrder) {
+            [ordered]@{
+                SourceDetails = [ordered]@{ Name = $sourceName }
+                Packages = @($packagesBySource[$sourceName].ToArray())
+            }
+        }
+        $canonicalManifest = [ordered]@{ Sources = @($canonicalSources) }
+        $canonicalBytes = [System.Text.Encoding]::UTF8.GetBytes(($canonicalManifest | ConvertTo-Json -Depth 5))
+
+        $tempImportPath = [System.IO.Path]::Combine(
+            [System.IO.Path]::GetTempPath(), 'wgam-import-' + [guid]::NewGuid().ToString('N') + '.json')
+        $importStream = [System.IO.FileStream]::new(
+            $tempImportPath, [System.IO.FileMode]::CreateNew,
+            [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        try {
+            $importStream.Write($canonicalBytes, 0, $canonicalBytes.Length)
+        }
+        finally {
+            $importStream.Dispose()
+        }
+
+        $wingetArgs = @('import', '--import-file', $tempImportPath)
+        Write-LogMessage "Importing validated package snapshot from '$FilePath'..." -Level Info
         $finalArgs = Get-WinGetArguments -BaseArgs $wingetArgs -CommandName 'import'
         $importTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetImport' -FallbackSeconds 3600
         $result = Invoke-WinGetCommand -Arguments $finalArgs -TimeoutSeconds $importTimeout -RetryCount 1 -RetryDelaySeconds 5
@@ -1133,7 +1490,6 @@ function Import-WinGetPackages {
             Output = $result.Output
             ErrorMessage = $result.ErrorMessage
         }
-
     }
     catch {
         Write-LogMessage "Error importing packages: $($_.Exception.Message)" -Level Error
@@ -1141,9 +1497,14 @@ function Import-WinGetPackages {
             Success = $false
             ExitCode = -1
             InstalledCount = 0
-            FailedCount = 0
+            FailedCount = $packageCount
             Output = ''
             ErrorMessage = $_.Exception.Message
+        }
+    }
+    finally {
+        if ($tempImportPath -and (Test-Path -LiteralPath $tempImportPath)) {
+            Remove-Item -LiteralPath $tempImportPath -Force -ErrorAction SilentlyContinue
         }
     }
 }
@@ -1245,6 +1606,13 @@ function Invoke-WinGetConfiguration {
     )
 
     try {
+        $preflight = Test-DeploymentOperationPreflight -OperationType Configure
+        if (-not $preflight.Passed) {
+            $message = $preflight.Errors -join ' '
+            Write-LogMessage "Configuration apply blocked by deployment policy: $message" -Level Error
+            return $false
+        }
+
         $resolvedPath = Resolve-ApplicationInputPath -Path $FilePath
 
         $wingetArgs = @('configure', '--file', $resolvedPath)
@@ -1361,8 +1729,16 @@ function Add-WinGetSource {
     )
 
     try {
-        if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Source name cannot be empty.' }
-        if ([string]::IsNullOrWhiteSpace($Argument)) { throw 'Source argument cannot be empty.' }
+        if (-not (Test-WinGetOptionValue -Value $Name -Description 'Source name')) { throw 'Source name must be non-empty and cannot begin with a dash or contain unsafe characters.' }
+        if (-not (Test-WinGetOptionValue -Value $Argument -Description 'Source argument')) { throw 'Source argument must be non-empty and cannot begin with a dash or contain unsafe characters.' }
+        if (-not [string]::IsNullOrEmpty($Type) -and
+            -not (Test-WinGetOptionValue -Value $Type -Description 'Source type')) {
+            throw 'Source type cannot begin with a dash or contain unsafe characters.'
+        }
+        if (-not [string]::IsNullOrEmpty($Header) -and
+            -not (Test-WinGetOptionValue -Value $Header -Description 'Source header')) {
+            throw 'Source header cannot begin with a dash or contain unsafe characters.'
+        }
 
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('source')
@@ -1412,7 +1788,11 @@ function Edit-WinGetSource {
     )
 
     try {
-        if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Source name cannot be empty.' }
+        if (-not (Test-WinGetOptionValue -Value $Name -Description 'Source name')) { throw 'Source name must be non-empty and cannot begin with a dash or contain unsafe characters.' }
+        if (-not [string]::IsNullOrEmpty($Header) -and
+            -not (Test-WinGetOptionValue -Value $Header -Description 'Source header')) {
+            throw 'Source header cannot begin with a dash or contain unsafe characters.'
+        }
 
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('source')
@@ -1444,7 +1824,7 @@ function Remove-WinGetSource {
     param([Parameter(Mandatory)][string]$Name)
 
     try {
-        if ([string]::IsNullOrWhiteSpace($Name)) { throw 'Source name cannot be empty.' }
+        if (-not (Test-WinGetOptionValue -Value $Name -Description 'Source name')) { throw 'Source name must be non-empty and cannot begin with a dash.' }
         $result = Invoke-WinGetServiceCommand -BaseArgs @('source', 'remove', '--name', $Name.Trim()) -CommandName 'source' -TimeoutKey 'WinGetList' -FallbackSeconds 120
         return [bool]$result.Success
     }
@@ -1466,7 +1846,8 @@ function Reset-WinGetSource {
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('source')
         $wingetArgs.Add('reset')
-        if (-not [string]::IsNullOrWhiteSpace($Name)) {
+        if ($null -ne $Name -and $Name -ne '') {
+            if (-not (Test-WinGetOptionValue -Value $Name -Description 'Source name')) { throw 'Source name cannot begin with a dash or contain unsafe characters.' }
             $wingetArgs.Add('--name')
             $wingetArgs.Add($Name.Trim())
         }
@@ -1491,7 +1872,8 @@ function Export-WinGetSource {
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('source')
         $wingetArgs.Add('export')
-        if (-not [string]::IsNullOrWhiteSpace($Name)) {
+        if ($null -ne $Name -and $Name -ne '') {
+            if (-not (Test-WinGetOptionValue -Value $Name -Description 'Source name')) { throw 'Source name cannot begin with a dash or contain unsafe characters.' }
             $wingetArgs.Add('--name')
             $wingetArgs.Add($Name.Trim())
         }
@@ -1509,8 +1891,18 @@ function Get-WinGetPins {
     [OutputType([System.Object[]])]
     param(
         [string]$PackageId,
-        [string]$Source
+        [string]$Source,
+        [switch]$ThrowOnError
     )
+
+    if ($null -ne $PackageId -and $PackageId -ne '' -and
+        -not (Test-WinGetOptionValue -Value $PackageId -Description 'Package ID')) {
+        throw 'Package ID cannot begin with a dash or contain unsafe characters.'
+    }
+    if ($null -ne $Source -and $Source -ne '' -and
+        -not (Test-WinGetOptionValue -Value $Source -Description 'Source')) {
+        throw 'Source cannot begin with a dash or contain unsafe characters.'
+    }
 
     $wingetArgs = [System.Collections.Generic.List[string]]::new()
     $wingetArgs.Add('pin')
@@ -1527,7 +1919,9 @@ function Get-WinGetPins {
 
     $query = Invoke-WinGetQuery -BaseArgs $wingetArgs.ToArray() -CommandName 'pin' -TimeoutKey 'WinGetList' -RetryCount 1
     if (-not $query.Success) {
-        Write-LogMessage "Failed to list WinGet pins: $($query.ErrorMessage)" -Level Error
+        $message = "Failed to list WinGet pins: $($query.ErrorMessage)"
+        Write-LogMessage $message -Level Error
+        if ($ThrowOnError) { throw $message }
         return @()
     }
     return @($query.Rows)
@@ -1546,7 +1940,7 @@ function Add-WinGetPin {
     )
 
     try {
-        if ([string]::IsNullOrWhiteSpace($PackageId)) { throw 'Package ID cannot be empty.' }
+        if (-not (Test-WinGetOptionValue -Value $PackageId -Description 'Package ID')) { throw 'Package ID must be non-empty and cannot begin with a dash.' }
 
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('pin')
@@ -1555,11 +1949,15 @@ function Add-WinGetPin {
         $wingetArgs.Add($PackageId.Trim())
         $wingetArgs.Add('--exact')
 
-        if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        if (-not [string]::IsNullOrEmpty($Version)) {
+            if (-not (Test-WinGetOptionValue -Value $Version -Description 'Pin version')) {
+                throw 'Pin version cannot begin with a dash or contain unsafe characters.'
+            }
             $wingetArgs.Add('--version')
             $wingetArgs.Add($Version.Trim())
         }
-        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+        if ($null -ne $Source -and $Source -ne '') {
+            if (-not (Test-WinGetOptionValue -Value $Source -Description 'Source')) { throw 'Source cannot begin with a dash or contain unsafe characters.' }
             $wingetArgs.Add('--source')
             $wingetArgs.Add($Source.Trim())
         }
@@ -1591,7 +1989,7 @@ function Remove-WinGetPin {
     )
 
     try {
-        if ([string]::IsNullOrWhiteSpace($PackageId)) { throw 'Package ID cannot be empty.' }
+        if (-not (Test-WinGetOptionValue -Value $PackageId -Description 'Package ID')) { throw 'Package ID must be non-empty and cannot begin with a dash.' }
 
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('pin')
@@ -1599,7 +1997,8 @@ function Remove-WinGetPin {
         $wingetArgs.Add('--id')
         $wingetArgs.Add($PackageId.Trim())
         $wingetArgs.Add('--exact')
-        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+        if ($null -ne $Source -and $Source -ne '') {
+            if (-not (Test-WinGetOptionValue -Value $Source -Description 'Source')) { throw 'Source cannot begin with a dash or contain unsafe characters.' }
             $wingetArgs.Add('--source')
             $wingetArgs.Add($Source.Trim())
         }
@@ -1626,7 +2025,8 @@ function Reset-WinGetPins {
         $wingetArgs = [System.Collections.Generic.List[string]]::new()
         $wingetArgs.Add('pin')
         $wingetArgs.Add('reset')
-        if (-not [string]::IsNullOrWhiteSpace($Source)) {
+        if ($null -ne $Source -and $Source -ne '') {
+            if (-not (Test-WinGetOptionValue -Value $Source -Description 'Source')) { throw 'Source cannot begin with a dash or contain unsafe characters.' }
             $wingetArgs.Add('--source')
             $wingetArgs.Add($Source.Trim())
         }
@@ -1672,12 +2072,12 @@ function Set-WinGetAdminSetting {
         }
     }
 
-    if ([string]::IsNullOrWhiteSpace($Name)) {
+    if (-not (Test-WinGetOptionValue -Value $Name -Description 'Administrator setting name')) {
         return [PSCustomObject]@{
             Success      = $false
             ExitCode     = -1
             Output       = ''
-            ErrorMessage = 'Administrator setting name cannot be empty.'
+            ErrorMessage = 'Administrator setting name cannot be empty, begin with a dash, or contain unsafe characters.'
         }
     }
 
@@ -1699,12 +2099,12 @@ function Reset-WinGetAdminSetting {
         }
     }
 
-    if ([string]::IsNullOrWhiteSpace($Name)) {
+    if (-not (Test-WinGetOptionValue -Value $Name -Description 'Administrator setting name')) {
         return [PSCustomObject]@{
             Success      = $false
             ExitCode     = -1
             Output       = ''
-            ErrorMessage = 'Administrator setting name cannot be empty.'
+            ErrorMessage = 'Administrator setting name cannot be empty, begin with a dash, or contain unsafe characters.'
         }
     }
 
@@ -1714,11 +2114,13 @@ function Reset-WinGetAdminSetting {
 function Get-WinGetConfigurationList {
     [CmdletBinding()]
     [OutputType([System.Object[]])]
-    param()
+    param([switch]$ThrowOnError)
 
     $query = Invoke-WinGetQuery -BaseArgs @('configure', 'list') -CommandName 'configure' -TimeoutKey 'WinGetList' -RetryCount 1
     if (-not $query.Success) {
-        Write-LogMessage "Failed to list WinGet configuration history: $($query.ErrorMessage)" -Level Error
+        $message = "Failed to list WinGet configuration history: $($query.ErrorMessage)"
+        Write-LogMessage $message -Level Error
+        if ($ThrowOnError) { throw $message }
         return @()
     }
     return @($query.Rows)
@@ -1729,13 +2131,20 @@ function Test-WinGetConfigurationState {
     [OutputType([System.Boolean])]
     param([Parameter(Mandatory)][string]$FilePath)
 
-    if (-not (Test-Path $FilePath)) {
-        Write-LogMessage "Configuration file not found: '$FilePath'" -Level Error
+    try {
+        $resolvedPath = Resolve-ApplicationInputPath -Path $FilePath
+        if (-not (Test-Path -LiteralPath $resolvedPath -PathType Leaf)) {
+            Write-LogMessage "Configuration file not found: '$resolvedPath'" -Level Error
+            return $false
+        }
+
+        $result = Invoke-WinGetServiceCommand -BaseArgs @('configure', 'test', '--file', $resolvedPath) -CommandName 'configure' -TimeoutKey 'WinGetList' -FallbackSeconds 300
+        return [bool]$result.Success
+    }
+    catch {
+        Write-LogMessage "Configuration test failed: $($_.Exception.Message)" -Level Error
         return $false
     }
-
-    $result = Invoke-WinGetServiceCommand -BaseArgs @('configure', 'test', '--file', $FilePath) -CommandName 'configure' -TimeoutKey 'WinGetList' -FallbackSeconds 300
-    return [bool]$result.Success
 }
 
 function Export-WinGetConfiguration {
@@ -1765,13 +2174,17 @@ function Export-WinGetConfiguration {
         $exportAllResources = ($PSCmdlet.ParameterSetName -eq 'All') -or $All
 
         if ($PSCmdlet.ParameterSetName -eq 'Package') {
-            if ([string]::IsNullOrWhiteSpace($PackageId)) { throw 'Package ID cannot be empty.' }
+            if (-not (Test-WinGetOptionValue -Value $PackageId -Description 'Package ID')) { throw 'Package ID must be non-empty and cannot begin with a dash.' }
             $wingetArgs.Add('--package-id')
             $wingetArgs.Add($PackageId.Trim())
         }
         elseif ($PSCmdlet.ParameterSetName -eq 'Resource') {
             if ([string]::IsNullOrWhiteSpace($Module) -or [string]::IsNullOrWhiteSpace($Resource)) {
                 throw 'Module and resource are required for resource export.'
+            }
+            if (-not (Test-WinGetOptionValue -Value $Module -Description 'Configuration module') -or
+                -not (Test-WinGetOptionValue -Value $Resource -Description 'Configuration resource')) {
+                throw 'Configuration module and resource cannot begin with a dash or contain unsafe characters.'
             }
             $wingetArgs.Add('--module')
             $wingetArgs.Add($Module.Trim())
@@ -1796,8 +2209,14 @@ function Invoke-WinGetConfigurationHistory {
     [OutputType([System.Boolean])]
     param([Parameter(Mandatory)][string]$HistoryIdentifier)
 
-    if ([string]::IsNullOrWhiteSpace($HistoryIdentifier)) {
-        Write-LogMessage 'Configuration history identifier cannot be empty.' -Level Error
+    if (-not (Test-WinGetOptionValue -Value $HistoryIdentifier -Description 'Configuration history identifier')) {
+        Write-LogMessage 'Configuration history identifier must be non-empty and cannot begin with a dash.' -Level Error
+        return $false
+    }
+
+    $preflight = Test-DeploymentOperationPreflight -OperationType ConfigureHistory
+    if (-not $preflight.Passed) {
+        Write-LogMessage ("Configuration history blocked by deployment policy: " + ($preflight.Errors -join ' ')) -Level Error
         return $false
     }
 

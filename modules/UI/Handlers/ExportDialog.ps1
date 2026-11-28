@@ -55,9 +55,14 @@ function Set-ExportPathExtension {
     WinGet, custom JSON, or PowerShell script formats. Use
     Show-SelectiveInstalledAppsExportDialog for checkbox-based selective export.
 #>
+function Set-ExportDialogPathFromSelection {
+    [CmdletBinding()]
+    param([string]$Path, [int]$FormatIndex)
+
+    return Set-ExportPathExtension -Path $Path -FormatIndex $FormatIndex
+}
+
 function Show-ExportInstalledAppsDialog {
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'exportJob', Justification = 'Window and timer closures read and clear this job state across UI callbacks.')]
-    [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseDeclaredVarsMoreThanAssignments', 'isExporting', Justification = 'Window and source-loading closures read this UI state across callbacks.')]
     [CmdletBinding()]
     param()
 
@@ -127,7 +132,7 @@ function Show-ExportInstalledAppsDialog {
                 FileName = "exported-apps.json"
             }
             if ($dialog.ShowDialog()) {
-                $pathTextBox.Text = $dialog.FileName
+                $pathTextBox.Text = Set-ExportDialogPathFromSelection -Path $dialog.FileName -FormatIndex $formatCombo.SelectedIndex
             }
         })
         $pathRow = New-Object System.Windows.Controls.Grid
@@ -179,7 +184,7 @@ function Show-ExportInstalledAppsDialog {
                 return
             }
 
-            $filePath = $pathTextBox.Text
+            $filePath = Set-ExportDialogPathFromSelection -Path $pathTextBox.Text -FormatIndex $formatCombo.SelectedIndex
             if ([string]::IsNullOrWhiteSpace($filePath)) {
                 [System.Windows.MessageBox]::Show("Please specify a file path.", "Validation", "OK", "Warning")
                 return

@@ -18,17 +18,20 @@ function Show-Progress {
 
     if (-not $Script:State.GUI.ProgressBar -or -not $Script:State.GUI.ProgressBar.Dispatcher) { return }
 
-    $showCancel = [bool]$WithCancel
-    $statusMessage = $Message
+    $invokeState = [PSCustomObject]@{
+        ShowCancel    = [bool]$WithCancel
+        StatusMessage = $Message
+    }
 
     try {
-        $Script:State.GUI.ProgressBar.Dispatcher.BeginInvoke([Action]{
+        $callback = [Action[object]]{
+            param($State)
             $Script:State.GUI.ProgressBar.Visibility = "Visible"
             $Script:State.GUI.ProgressBar.IsIndeterminate = $true
             $Script:State.GUI.ProgressBar.Value = 0
 
             if ($Script:State.GUI.CancelButton) {
-                if ($showCancel) {
+                if ($State.ShowCancel) {
                     $Script:State.GUI.CancelButton.Visibility = "Visible"
                     $Script:State.GUI.CancelButton.Content = "Cancel"
                     $Script:State.GUI.CancelButton.IsEnabled = $true
@@ -38,8 +41,8 @@ function Show-Progress {
                 }
             }
 
-            if (-not [string]::IsNullOrWhiteSpace($statusMessage) -and $Script:State.GUI.StatusMessage) {
-                $Script:State.GUI.StatusMessage.Text = $statusMessage
+            if (-not [string]::IsNullOrWhiteSpace($State.StatusMessage) -and $Script:State.GUI.StatusMessage) {
+                $Script:State.GUI.StatusMessage.Text = $State.StatusMessage
             }
 
             if ($Script:State.GUI.OperationDetail) {
@@ -48,7 +51,8 @@ function Show-Progress {
             }
 
             Write-Debug "Progress indicator shown."
-        }) | Out-Null
+        }
+        $Script:State.GUI.ProgressBar.Dispatcher.BeginInvoke($callback, @($invokeState)) | Out-Null
     }
     catch {
         Write-Debug "Progress bar dispatcher failed: $($_.Exception.Message)"

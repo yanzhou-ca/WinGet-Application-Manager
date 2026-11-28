@@ -51,6 +51,15 @@ Describe 'Settings persistence' {
         $loaded.CategoryMappings.Count | Should -Be $defaults.CategoryMappings.Count
     }
 
+    It 'returns false when the settings file cannot be replaced' {
+        $Script:State.SettingsFilePath = $script:tmp
+
+        $result = Save-Settings -Settings @{ CategoryMappings = @{} } -PassThru
+
+        $result -is [bool] | Should -BeTrue
+        $result | Should -BeFalse
+    }
+
     It 'keeps user edits to a default category' {
         $defaults = Get-DefaultSettings
         $name = @($defaults.CategoryMappings.Keys)[0]

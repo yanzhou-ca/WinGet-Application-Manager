@@ -39,34 +39,67 @@ function Test-JsonValidity {
             $JsonContent | ConvertFrom-Json
         }
 
-        # Support both legacy array format [...] and new schema format { SchemaVersion, Applications: [...] }
+        # Support both legacy array format [...] and new schema format { SchemaVersion, Applications: [...] }.
+        $trimmedJson = $JsonContent.TrimStart()
+        $isObjectDocument = $parsedJson -is [PSCustomObject] -or $parsedJson -is [System.Collections.IDictionary]
         $appList = @()
-        if ($parsedJson -is [array]) {
-            $appList = $parsedJson
-        } elseif ($parsedJson.PSObject.Properties['Applications']) {
-            $appList = @($parsedJson.Applications)
-        } elseif ($JsonContent.TrimStart() -match '^\[' -and $parsedJson.PSObject.Properties['PackageId']) {
-            # PowerShell unwraps single-element JSON arrays to a single object - re-wrap
+        if ($trimmedJson.StartsWith('[')) {
+            if ($null -eq $parsedJson) {
+                return @{ IsValid = $false; Error = "JSON application array cannot be empty."; ParsedData = $null }
+            }
+            # Windows PowerShell unwraps a single-element root array.
             $appList = @($parsedJson)
-        } elseif ($JsonContent.TrimStart() -match '^\[') {
-            # Single-element array without PackageId (PS unwrapped it)
-            $appList = @($parsedJson)
-        } else {
+        }
+        elseif ($isObjectDocument) {
+            if (-not $parsedJson.PSObject.Properties['Applications']) {
+                return @{ IsValid = $false; Error = "JSON object must contain an 'Applications' array."; ParsedData = $null }
+            }
+            if ($parsedJson.PSObject.Properties['SchemaVersion']) {
+                $schemaVersion = $parsedJson.SchemaVersion
+                if ($schemaVersion -is [string]) {
+                    $normalizedSchema = $schemaVersion
+                }
+                elseif ($schemaVersion -is [int] -or $schemaVersion -is [long] -or
+                        $schemaVersion -is [double] -or $schemaVersion -is [decimal]) {
+                    $normalizedSchema = [Convert]::ToString($schemaVersion, [System.Globalization.CultureInfo]::InvariantCulture)
+                }
+                else {
+                    return @{ IsValid = $false; Error = "List SchemaVersion must be a supported scalar version."; ParsedData = $null }
+                }
+                if ($normalizedSchema -notin @('1.0','1.1')) {
+                    return @{ IsValid = $false; Error = "Unsupported list SchemaVersion '$normalizedSchema'."; ParsedData = $null }
+                }
+            }
+            # Inspect the property before @() wraps it: a map or scalar must never become
+            # an apparently valid one-item application array.
+            $applications = $parsedJson.Applications
+            if ($applications -isnot [System.Collections.IList]) {
+                return @{ IsValid = $false; Error = "JSON object 'Applications' property must be an array."; ParsedData = $null }
+            }
+            $appList = @($applications)
+        }
+        else {
             return @{ IsValid = $false; Error = "JSON must be an array of applications or an object with an 'Applications' array."; ParsedData = $null }
         }
 
         $seenPackageIds = @{}
         foreach ($item in $appList) {
+            if ($item -isnot [PSCustomObject] -and $item -isnot [System.Collections.IDictionary]) {
+                return @{ IsValid = $false; Error = "Each application entry must be an object."; ParsedData = $null }
+            }
             if (-not $item.PSObject.Properties['PackageId']) {
                 return @{ IsValid = $false; Error = "An item in the JSON is missing required 'PackageId' property."; ParsedData = $null }
             }
-
-            $packageIdValue = [string]$item.PackageId
-            if ([string]::IsNullOrWhiteSpace($packageIdValue)) {
-                return @{ IsValid = $false; Error = "An item in the JSON has an empty 'PackageId'."; ParsedData = $null }
+            if ($item.PackageId -isnot [string] -or [string]::IsNullOrWhiteSpace($item.PackageId)) {
+                return @{ IsValid = $false; Error = "Application PackageId must be a non-empty string."; ParsedData = $null }
+            }
+            foreach ($field in @('Name','Source','Category','Priority','DesiredVersion','VersionPin','Version')) {
+                if ($item.PSObject.Properties[$field] -and $item.$field -isnot [string]) {
+                    return @{ IsValid = $false; Error = "Application $field must be a string."; ParsedData = $null }
+                }
             }
 
-            $packageIdValue = $packageIdValue.Trim()
+            $packageIdValue = $item.PackageId.Trim()
             if ($seenPackageIds.ContainsKey($packageIdValue)) {
                 return @{ IsValid = $false; Error = "Duplicate PackageId '$packageIdValue' found. Each entry must have a unique PackageId."; ParsedData = $null }
             }
@@ -762,6 +795,135 @@ function Open-MyApplicationsListFromFile {
     }
 }
 
+function New-PersistenceTemporaryPath {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][string]$DestinationPath)
+
+    $bytes = [byte[]]::new(32)
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { [void]$rng.GetBytes($bytes) }
+    finally { $rng.Dispose() }
+    $token = [System.BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+    $parent = Split-Path -Path $DestinationPath -Parent
+    return Join-Path $parent ([System.IO.Path]::GetFileName($DestinationPath) + ".$token.tmp")
+}
+
+function Write-PersistenceTemporaryFile {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)][string]$DestinationPath,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Content
+    )
+
+    $tempPath = New-PersistenceTemporaryPath -DestinationPath $DestinationPath
+    $stream = $null
+    $writer = $null
+    $created = $false
+    try {
+        $stream = [System.IO.FileStream]::new(
+            $tempPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write,
+            [System.IO.FileShare]::None)
+        $created = $true
+        $writer = [System.IO.StreamWriter]::new($stream, (New-Object System.Text.UTF8Encoding($false)))
+        $writer.Write($Content)
+        $writer.Flush()
+        $stream.Flush($true)
+        $writer.Dispose()
+        $writer = $null
+        $stream.Dispose()
+        $stream = $null
+        return $tempPath
+    }
+    catch {
+        if ($writer) { $writer.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($created -and (Test-Path -LiteralPath $tempPath -PathType Leaf)) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
+function Get-PersistenceStreamHash {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param([Parameter(Mandatory)][System.IO.Stream]$Stream)
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($Stream)
+        return [System.BitConverter]::ToString($hash).Replace('-', '')
+    }
+    finally { $sha.Dispose() }
+}
+
+function Copy-PersistenceBackup {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$SourcePath,
+        [Parameter(Mandatory)][string]$BackupPath
+    )
+
+    $tempPath = New-PersistenceTemporaryPath -DestinationPath $BackupPath
+    $source = $null
+    $stream = $null
+    $created = $false
+    try {
+        $source = [System.IO.FileStream]::new(
+            $SourcePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::Read -bor [System.IO.FileShare]::Delete))
+        $stream = [System.IO.FileStream]::new(
+            $tempPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::ReadWrite,
+            [System.IO.FileShare]::None)
+        $created = $true
+
+        # Hash the exact source snapshot, then prove both the copy and the still-open source
+        # match it. A same-length concurrent write must fail just like a truncated copy.
+        $sourceHash = Get-PersistenceStreamHash -Stream $source
+        $source.Position = 0
+        $source.CopyTo($stream)
+        $stream.Flush($true)
+        $stream.Position = 0
+        $copyHash = Get-PersistenceStreamHash -Stream $stream
+        $source.Position = 0
+        $currentSourceHash = Get-PersistenceStreamHash -Stream $source
+        if (-not [string]::Equals($sourceHash, $copyHash, [System.StringComparison]::Ordinal) -or
+            -not [string]::Equals($sourceHash, $currentSourceHash, [System.StringComparison]::Ordinal)) {
+            throw "List backup verification failed at: $BackupPath"
+        }
+
+        $stream.Dispose()
+        $stream = $null
+
+        if (Test-Path -LiteralPath $BackupPath) {
+            $backupItem = Get-Item -LiteralPath $BackupPath -Force -ErrorAction Stop
+            if ($backupItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "List backup path is a reparse point which is not allowed: $BackupPath"
+            }
+        }
+        # Replacing the directory entry atomically avoids writing through an existing hard link.
+        Move-Item -LiteralPath $tempPath -Destination $BackupPath -Force -ErrorAction Stop
+        $tempPath = $null
+        if (-not (Test-Path -LiteralPath $BackupPath -PathType Leaf)) {
+            throw "List backup was not created at: $BackupPath"
+        }
+        # Retain the live-source lock through the atomic backup replacement. Readers and
+        # delete-sharing consumers remain compatible, but no writer can exploit the gap.
+        $source.Dispose()
+        $source = $null
+    }
+    catch {
+        if ($source) { $source.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($created -and $tempPath -and (Test-Path -LiteralPath $tempPath -PathType Leaf)) {
+            Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+}
+
 <#
 .SYNOPSIS
     Saves the application list to a JSON file.
@@ -781,6 +943,7 @@ function Save-MyApplicationsList {
         $Document
     )
 
+    $tempFile = $null
     try {
         $doc = $null
         if ($Document) {
@@ -836,6 +999,8 @@ function Save-MyApplicationsList {
         if ($FilePath -notmatch '\.json$') {
             $FilePath = "$FilePath.json"
         }
+        # Validate the actual destination, not only the name before extension appending.
+        $FilePath = Test-SafePathPolicy -Path $FilePath -AllowNonExisting
 
         $exportData = @{
             SchemaVersion = "1.1"
@@ -862,10 +1027,13 @@ function Save-MyApplicationsList {
         }
 
         $jsonContent = $exportData | ConvertTo-Json -Depth 5
-        $tempFile = "$FilePath.tmp"
-        Write-Utf8NoBomFile -Path $tempFile -Content $jsonContent
-        if (Test-Path -LiteralPath $FilePath) { Copy-Item -LiteralPath $FilePath -Destination "$FilePath.bak" -Force -ErrorAction SilentlyContinue }
-        Move-Item $tempFile $FilePath -Force
+        $tempFile = Write-PersistenceTemporaryFile -DestinationPath $FilePath -Content $jsonContent
+        if (Test-Path -LiteralPath $FilePath -PathType Leaf) {
+            $backupPath = Test-SafePathPolicy -Path ($FilePath + '.bak') -AllowNonExisting
+            Copy-PersistenceBackup -SourcePath $FilePath -BackupPath $backupPath
+        }
+        Move-Item -LiteralPath $tempFile -Destination $FilePath -Force -ErrorAction Stop
+        $tempFile = $null
 
         $doc.FilePath = $FilePath
         $doc.DisplayName = [System.IO.Path]::GetFileNameWithoutExtension($FilePath)
@@ -876,6 +1044,9 @@ function Save-MyApplicationsList {
         return $true
     }
     catch {
+        if ($tempFile -and (Test-Path -LiteralPath $tempFile -PathType Leaf)) {
+            Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+        }
         Write-LogMessage "Failed to save application list: $($_.Exception.Message)" -Level Error
         return $false
     }
@@ -1015,6 +1186,145 @@ function Export-DeploymentScript {
     }
 }
 
+function Get-DeploymentWinGetTrustScript {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    # Shared by both generated formats. PATH is never searched, and elevation fails closed.
+    # Kept concise because batch carries this text in one -EncodedCommand argument.
+    return @'
+function Get-DeploymentMachineProgramFilesRoot{try{$f=[Environment]::GetEnvironmentVariable('ProgramW6432','Machine');if([string]::IsNullOrWhiteSpace($f)){$f=[Environment]::GetEnvironmentVariable('ProgramFiles','Machine')};if([string]::IsNullOrWhiteSpace($f)){return $null};return [IO.Path]::GetFullPath($f)}catch{return $null}}
+function Test-DeploymentElevation{try{return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)}catch{return $true}}
+function Test-DeploymentWinGetCandidate{
+param($CandidatePath,$Elevated)
+try{
+$p=[IO.Path]::GetFullPath($CandidatePath)
+$i=gi -LiteralPath $p -Force -EA Stop
+if($i-isnot[IO.FileInfo]){return $false}
+$r=($i.Attributes-band[IO.FileAttributes]::ReparsePoint)-ne0
+$a=$env:LOCALAPPDATA-and$p-eq[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'))
+$k=$false
+$f=Get-DeploymentMachineProgramFilesRoot
+if($f){
+$root=[IO.Path]::GetFullPath((Join-Path $f 'WindowsApps'))+'\'
+if($p.StartsWith($root,[StringComparison]::OrdinalIgnoreCase)){
+$q=($p.Substring($root.Length))-split'[\\/]'
+$k=$q.Count-eq2-and$q[0]-match'^Microsoft\.DesktopAppInstaller_[0-9]+(?:\.[0-9]+){3}_(?:x64|x86|arm64)__8wekyb3d8bbwe$'-and$q[1]-ieq'winget.exe'
+}
+}
+if(($Elevated-and!$k)-or(!$Elevated-and!$a-and!$k)-or($k-and$r)){return $false}
+try{$s=Get-AuthenticodeSignature -LiteralPath $p -EA Stop}catch{return(!$Elevated-and$a-and$r)}
+return ($s.Status-eq'Valid')-or(!$Elevated-and$a-and$r-and$s.Status-eq'UnknownError')
+}catch{return $false}
+}
+'@
+}
+
+function Get-DeploymentWinGetResolverScript {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    $resolver = @'
+function Get-DeploymentWinGetVersionWithTimeout {
+    param([string]$FilePath, [int]$TimeoutSeconds = 5)
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    $psi.Arguments = '--version'
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $process = $null
+    try {
+        $process = [System.Diagnostics.Process]::Start($psi)
+        $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+        $stderrTask = $process.StandardError.ReadToEndAsync()
+        $timeoutMs = [Math]::Max(1, [Math]::Min(5, $TimeoutSeconds)) * 1000
+        if (-not $process.WaitForExit($timeoutMs)) {
+            $taskkillPath = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+            try {
+                $killer = Start-Process -FilePath $taskkillPath -ArgumentList @('/PID', [string]$process.Id, '/T', '/F') -NoNewWindow -PassThru -Wait -ErrorAction Stop
+                if ($killer.ExitCode -eq 0) { return $null }
+            }
+            catch { }
+            try { $process.Kill() } catch { }
+            return $null
+        }
+        [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 2000)
+        if ($process.ExitCode -ne 0 -or -not $stdoutTask.IsCompleted -or $stdoutTask.IsFaulted) { return $null }
+        return $stdoutTask.Result.Trim()
+    }
+    catch { return $null }
+    finally {
+        if ($process) { $process.Dispose() }
+    }
+}
+
+function Resolve-DeploymentWinGet {
+    param([int]$TimeoutSeconds = 5)
+
+    $Script:WinGetPath = $null
+    $elevated = Test-DeploymentElevation
+    $candidates = [System.Collections.Generic.List[string]]::new()
+    $seen = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    if (-not $elevated -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        [void]$candidates.Add([System.IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe')))
+    }
+    $programFiles = Get-DeploymentMachineProgramFilesRoot
+    if (-not [string]::IsNullOrWhiteSpace($programFiles)) {
+        $packageRoot = [System.IO.Path]::GetFullPath((Join-Path $programFiles 'WindowsApps'))
+        if (Test-Path -LiteralPath $packageRoot -PathType Container) {
+            $packageDirs = Get-ChildItem -LiteralPath $packageRoot -Directory -Filter 'Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe' -ErrorAction SilentlyContinue
+            foreach ($packageDir in $packageDirs) { [void]$candidates.Add((Join-Path $packageDir.FullName 'winget.exe')) }
+        }
+    }
+
+    $deadline = [datetime]::UtcNow.AddSeconds([Math]::Max(1, [Math]::Min(10, $TimeoutSeconds)))
+    foreach ($candidate in $candidates) {
+        if (-not $seen.Add($candidate)) { continue }
+        if (-not (Test-DeploymentWinGetCandidate -CandidatePath $candidate -Elevated $elevated)) { continue }
+        $remaining = ($deadline - [datetime]::UtcNow).TotalSeconds
+        if ($remaining -le 0) { break }
+        $probeSeconds = [Math]::Max(1, [Math]::Min(5, [int][Math]::Ceiling($remaining)))
+        $version = Get-DeploymentWinGetVersionWithTimeout -FilePath $candidate -TimeoutSeconds $probeSeconds
+        if ($null -ne $version) {
+            # Probe and execute this same validated full path; never resolve the name again.
+            $Script:WinGetPath = $candidate
+            return $version
+        }
+    }
+    return $null
+}
+'@
+    return (Get-DeploymentWinGetTrustScript) + "`r`n" + $resolver
+}
+
+function Get-DeploymentBatchWinGetResolverScript {
+    [CmdletBinding()]
+    [OutputType([string])]
+    param()
+
+    # Path-only resolver for -EncodedCommand: no version text may enter the for /f capture.
+    $resolver = @'
+function Resolve-DeploymentWinGet{
+$Script:WinGetPath=$null
+$e=Test-DeploymentElevation
+$c=@()
+if(!$e-and$env:LOCALAPPDATA){$c+=[IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'))}
+$f=Get-DeploymentMachineProgramFilesRoot
+if($f){
+$r=[IO.Path]::GetFullPath((Join-Path $f 'WindowsApps'))
+if(Test-Path -LiteralPath $r -PathType Container){$c+=@(gci -LiteralPath $r -Directory -Filter 'Microsoft.DesktopAppInstaller_*__8wekyb3d8bbwe' -EA SilentlyContinue|%{Join-Path $_.FullName 'winget.exe'})}
+}
+foreach($p in $c){if(Test-DeploymentWinGetCandidate $p $e){$Script:WinGetPath=$p;return $p}}
+}
+'@
+    return (Get-DeploymentWinGetTrustScript) + "`r`n" + $resolver
+}
+
 <#
 .SYNOPSIS
     Generates a Windows deployment script for automated installation.
@@ -1060,6 +1370,7 @@ $appEntries = foreach ($app in $Applications) {
 }
 
 $appArrayContent = $appEntries -join ",`r`n"
+$resolverContent = Get-DeploymentWinGetResolverScript
 
 $generatedDate = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss UTC')
 
@@ -1095,6 +1406,7 @@ param(
 
 `$ErrorActionPreference = 'Continue'
 `$ProgressPreference = 'SilentlyContinue'
+`$Script:WinGetPath = `$null
 
 # Logging
 `$Script:LogPath = Join-Path `$env:TEMP ("deployment-log-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + ".log")
@@ -1118,32 +1430,32 @@ function Write-DeployLog {
 {APP_ARRAY}
 ) | ForEach-Object { `$_ | ConvertFrom-Json }
 
-# WinGet Availability
+# Trusted WinGet resolver (embedded so the exported script is self-contained)
+{DEPLOYMENT_WINGET_RESOLVER}
+
 function Wait-ForWinGet {
     param([int]`$TimeoutSeconds = 300)
 
     Write-DeployLog "Checking for WinGet availability..."
+    `$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
-    # Check if winget is already available
-    `$winget = Get-Command winget.exe -ErrorAction SilentlyContinue
-    if (`$winget) {
-        `$version = & winget.exe --version 2>`$null
+    `$version = Resolve-DeploymentWinGet -TimeoutSeconds `$TimeoutSeconds
+    if (`$null -ne `$version) {
+        `$stopwatch.Stop()
         Write-DeployLog "WinGet is available: `$version" -Level SUCCESS
         return `$true
     }
 
     Write-DeployLog "WinGet not found. Waiting up to `$TimeoutSeconds seconds for App Installer..." -Level WARN
-
-    `$stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
     while (`$stopwatch.Elapsed.TotalSeconds -lt `$TimeoutSeconds) {
-        Start-Sleep -Seconds 10
+        `$remainingSeconds = [Math]::Max(1, [int](`$TimeoutSeconds - `$stopwatch.Elapsed.TotalSeconds))
+        Start-Sleep -Seconds ([Math]::Min(10, `$remainingSeconds))
+        if (`$stopwatch.Elapsed.TotalSeconds -ge `$TimeoutSeconds) { break }
 
-        # Refresh PATH in case App Installer was just provisioned
-        `$env:PATH = [System.Environment]::GetEnvironmentVariable("PATH", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("PATH", "User")
-
-        `$winget = Get-Command winget.exe -ErrorAction SilentlyContinue
-        if (`$winget) {
-            `$version = & winget.exe --version 2>`$null
+        # Re-enumerate only the trusted WindowsApps locations in case App Installer was provisioned.
+        `$version = Resolve-DeploymentWinGet -TimeoutSeconds `$TimeoutSeconds
+        if (`$null -ne `$version) {
+            `$stopwatch.Stop()
             Write-DeployLog "WinGet became available after `$([int]`$stopwatch.Elapsed.TotalSeconds)s: `$version" -Level SUCCESS
             return `$true
         }
@@ -1168,6 +1480,21 @@ function ConvertTo-ArgumentString {
         }
     }
     return (`$parts -join ' ')
+}
+
+function Stop-DeploymentProcessTree {
+    param([System.Diagnostics.Process]`$Process)
+
+    if (-not `$Process -or `$Process.HasExited) { return }
+    try {
+        `$taskkillPath = Join-Path `$env:SystemRoot 'System32\taskkill.exe'
+        `$killer = Start-Process -FilePath `$taskkillPath -ArgumentList @('/PID', [string]`$Process.Id, '/T', '/F') -NoNewWindow -PassThru -Wait -ErrorAction Stop
+        if (`$killer.ExitCode -eq 0) { return }
+    }
+    catch {
+        Write-DeployLog "taskkill failed for PID `$(`$Process.Id): `$(`$_.Exception.Message)" -Level WARN
+    }
+    try { `$Process.Kill() } catch { Write-DeployLog "Fallback process kill failed: `$(`$_.Exception.Message)" -Level WARN }
 }
 
 # Elevation Check
@@ -1231,7 +1558,7 @@ foreach (`$app in `$ApplicationsToInstall) {
 
     try {
         `$psi = [System.Diagnostics.ProcessStartInfo]::new()
-        `$psi.FileName = 'winget.exe'
+        `$psi.FileName = `$Script:WinGetPath
         `$psi.UseShellExecute = `$false
         `$psi.CreateNoWindow = `$true
         # ProcessStartInfo.ArgumentList is .NET Core only (PowerShell 7); on Windows PowerShell 5.1
@@ -1245,12 +1572,7 @@ foreach (`$app in `$ApplicationsToInstall) {
 
         try {
             if (-not `$process.WaitForExit(`$PerAppTimeoutSeconds * 1000)) {
-                try {
-                    `$process.Kill(`$true)
-                }
-                catch {
-                    try { `$process.Kill() } catch {}
-                }
+                Stop-DeploymentProcessTree -Process `$process
                 throw "Timed out after `$PerAppTimeoutSeconds seconds"
             }
 
@@ -1324,6 +1646,7 @@ $scriptBody = $scriptBody -replace '\{LIST_NAME\}', $safeListName
 $scriptBody = $scriptBody -replace '\{APP_COUNT\}', $Applications.Count
 $scriptBody = $scriptBody -replace '\{SCRIPT_NAME\}', $scriptName
 $scriptBody = $scriptBody -replace '\{APP_ARRAY\}', $appArrayContent
+$scriptBody = $scriptBody.Replace('{DEPLOYMENT_WINGET_RESOLVER}', $resolverContent)
 
 return $scriptBody
 
@@ -1347,14 +1670,23 @@ function New-SimpleCommandsContent {
         [Parameter(Mandatory)][ValidateSet('PowerShell','Batch')][string]$Format
     )
 
+$maxPackageIdLength = 256
+$maxVersionLength = 128
+$maxSourceLength = 128
+$maxCommandLineLength = 6000
+
 $commands = foreach ($app in $Applications) {
     if ([string]::IsNullOrWhiteSpace($app.PackageId)) {
         Write-Warning "Skipping application with empty PackageId"
         continue
     }
 
-    # Validate PackageId contains only safe characters
+    # Bound every value before validating or emitting it. Batch has a hard command-line limit,
+    # and applying the same contract to PowerShell keeps both simple exporters consistent.
     $safePackageId = [string]$app.PackageId
+    if ($safePackageId.Length -gt $maxPackageIdLength) {
+        throw "WinGet PackageId exceeds $maxPackageIdLength characters in simple deployment export."
+    }
     if (-not (Test-WinGetPackageIdFormat -PackageId $safePackageId)) {
         throw "Invalid characters in PackageId: $($app.PackageId)"
     }
@@ -1367,7 +1699,33 @@ $commands = foreach ($app in $Applications) {
     [void]$parts.Add('--disable-interactivity')
     [void]$parts.Add('--accept-source-agreements')
     [void]$parts.Add('--accept-package-agreements')
-    ($parts.ToArray() -join ' ')
+    if (-not [string]::IsNullOrWhiteSpace($app.DesiredVersion)) {
+        $version = ([string]$app.DesiredVersion).Trim()
+        if ($version.Length -gt $maxVersionLength) {
+            throw "WinGet version exceeds $maxVersionLength characters in simple deployment export."
+        }
+        if ($version -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*\z') {
+            throw "Invalid WinGet version in simple deployment export: $version"
+        }
+        [void]$parts.Add('--version')
+        [void]$parts.Add($version)
+    }
+    if (-not [string]::IsNullOrWhiteSpace($app.Source)) {
+        $sourceName = ([string]$app.Source).Trim()
+        if ($sourceName.Length -gt $maxSourceLength) {
+            throw "WinGet source exceeds $maxSourceLength characters in simple deployment export."
+        }
+        if ($sourceName -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') {
+            throw "Invalid WinGet source in simple deployment export: $sourceName"
+        }
+        [void]$parts.Add('--source')
+        [void]$parts.Add($sourceName)
+    }
+    $commandLine = $parts.ToArray() -join ' '
+    if ($commandLine.Length -gt $maxCommandLineLength) {
+        throw "Generated install command exceeds $maxCommandLineLength characters."
+    }
+    $commandLine
 }
 
 # PowerShell: ';' runs every command whatever the previous one returned. Batch: '&&' would stop at
@@ -1440,24 +1798,62 @@ function New-DeploymentBatchContent {
 
     $generatedDate = [datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss UTC')
     $appCount = $Applications.Count
+    # Carry the trusted resolver inline as UTF-16LE base64. No TEMP file is written or decoded,
+    # and the entry point emits only the validated full path for the for /f capture below.
+    $resolverEntryPoint = '$null=Resolve-DeploymentWinGet;if($Script:WinGetPath){[Console]::Out.WriteLine($Script:WinGetPath)}'
+    $resolverContent = (Get-DeploymentBatchWinGetResolverScript) + "`r`n`r`n" + $resolverEntryPoint
+    $resolverEncoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($resolverContent))
+    $resolverSetupLines = [System.Collections.Generic.List[string]]::new()
+    for ($offset = 0; $offset -lt $resolverEncoded.Length; $offset += 1024) {
+        $chunk = $resolverEncoded.Substring($offset, [Math]::Min(1024, $resolverEncoded.Length - $offset))
+        $prefix = if ($offset -eq 0) { 'set "WGAM_RESOLVER=' } else { 'set "WGAM_RESOLVER=!WGAM_RESOLVER!' }
+        $resolverSetupLines.Add($prefix + $chunk + '"')
+    }
+    $resolverSetupText = $resolverSetupLines -join "`r`n"
+    $resolverCommand = 'for /f "delims=" %%P in (''"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand !WGAM_RESOLVER! 2^>nul'') do if not defined WINGET set "WINGET=%%~fP"'
 
+    $maxNameLength = 512
+    $maxPackageIdLength = 256
+    $maxSourceLength = 128
+    $maxVersionLength = 128
     $appBlocks = [System.Collections.Generic.List[string]]::new()
     foreach ($app in $Applications) {
         $packageId = [string]$app.PackageId
+        if ($packageId.Length -gt $maxPackageIdLength) {
+            throw "WinGet PackageId exceeds $maxPackageIdLength characters in batch deployment export."
+        }
         if (-not (Test-WinGetPackageIdFormat -PackageId $packageId)) {
             throw "Invalid WinGet PackageId in batch deployment export: $packageId"
         }
         $safeName = & $sanitize ([string]$app.Name)
         if ([string]::IsNullOrWhiteSpace($safeName)) { $safeName = $packageId }
+        if ($safeName.Length -gt $maxNameLength) {
+            # Reserve room for an ellipsis and never split a UTF-16 surrogate pair.
+            $keep = $maxNameLength - 3
+            if ([char]::IsHighSurrogate($safeName[$keep - 1])) { $keep-- }
+            $safeName = $safeName.Substring(0, $keep).TrimEnd() + '...'
+        }
 
         $installArgs = "--id $packageId --exact --silent --disable-interactivity --accept-source-agreements --accept-package-agreements"
         if (-not [string]::IsNullOrWhiteSpace($app.DesiredVersion)) {
-            $ver = & $sanitize ([string]$app.DesiredVersion)
-            if ($ver) { $installArgs += " --version $ver" }
+            $ver = ([string]$app.DesiredVersion).Trim()
+            if ($ver.Length -gt $maxVersionLength) {
+                throw "WinGet version exceeds $maxVersionLength characters in batch deployment export."
+            }
+            if ($ver -notmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*\z') {
+                throw "Invalid WinGet version in batch deployment export: $ver"
+            }
+            $installArgs += " --version $ver"
         }
         if (-not [string]::IsNullOrWhiteSpace($app.Source) -and $app.Source -ne 'winget') {
-            $src = & $sanitize ([string]$app.Source)
-            if ($src) { $installArgs += " --source $src" }
+            $src = ([string]$app.Source).Trim()
+            if ($src.Length -gt $maxSourceLength) {
+                throw "WinGet source exceeds $maxSourceLength characters in batch deployment export."
+            }
+            if ($src -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\z') {
+                throw "Invalid WinGet source in batch deployment export: $src"
+            }
+            $installArgs += " --source $src"
         }
 
         $appBlocks.Add(@"
@@ -1466,7 +1862,7 @@ call :log "[!_current!/$appCount] Installing $safeName ($packageId)..."
 if defined DRYRUN (
     call :log "  DRYRUN: winget install $installArgs"
 ) else (
-    winget install $installArgs
+    "%WINGET%" install $installArgs
     call :handle_result "$safeName" "$packageId" !errorlevel!
 )
 "@)
@@ -1475,7 +1871,7 @@ if defined DRYRUN (
 
     $content = @"
 @echo off
-chcp 65001 >nul
+"%SystemRoot%\System32\chcp.com" 65001 >nul
 setlocal enabledelayedexpansion
 REM ============================================================================
 REM  Windows Deployment Batch - Automated Application Installation via WinGet
@@ -1506,13 +1902,13 @@ if defined DRYRUN call :log "DRY RUN - no changes will be made."
 call :log "Log file: !LOGFILE!"
 call :log "================================================================"
 
-where winget >nul 2>&1
-if errorlevel 1 (
-    call :log "[ERROR] winget was not found on PATH. Install 'App Installer' and retry."
-    exit /b 1
-)
+$resolverSetupText
+set "WINGET="
+    $resolverCommand
+set "WGAM_RESOLVER="
+if not defined WINGET goto :resolver_failed
 
-net session >nul 2>&1
+"%SystemRoot%\System32\net.exe" session >nul 2>&1
 if errorlevel 1 (
     call :log "[WARN] Not running as Administrator - some packages may fail to install."
 )
@@ -1547,6 +1943,10 @@ REM "Installing Git (Git.Git)..." -- does not close an (echo ...) block early, a
 REM in a digit is not misread as a file-descriptor redirect.
 >>"!LOGFILE!" echo [%DATE% %TIME%] %~1
 goto :eof
+
+:resolver_failed
+call :log "[ERROR] A trusted WindowsApps winget executable could not be found and validated."
+exit /b 1
 "@
 
     # Normalize to CRLF regardless of how this source file was saved: cmd.exe mis-parses

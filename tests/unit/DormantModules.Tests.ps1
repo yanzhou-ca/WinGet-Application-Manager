@@ -123,6 +123,32 @@ Write-Output ('alive samples=' + `$stats.SamplesCount)
             finally { $manager.StopAutoSave() }
         }
 
+        It 'Cleanup removes only expired incremental-state files' {
+            $manager = [IncrementalStateManager]::new([PSCustomObject]@{ SessionId = 'cleanup'; DataVersion = 1 })
+            $owned = @($manager.BaseSnapshotPath, $manager.ChangeLogPath)
+            $unrelated = Join-Path (Split-Path $manager.BaseSnapshotPath -Parent) 'unrelated.json'
+            foreach ($path in @($owned + $unrelated)) {
+                Set-Content -LiteralPath $path -Value '{}'
+                (Get-Item -LiteralPath $path).LastWriteTimeUtc = [datetime]::UtcNow.AddDays(-30)
+            }
+
+            $manager.Cleanup(7)
+
+            Test-Path -LiteralPath $unrelated | Should -BeTrue
+            foreach ($path in $owned) { Test-Path -LiteralPath $path | Should -BeFalse }
+        }
+
+        It 'AutoStart retains one manager and returns it through PassThru' {
+            $state = [ApplicationState]::new()
+            $first = Save-StateIncrementally -State $state -AutoStart -PassThru
+            $second = Save-StateIncrementally -State $state -AutoStart -PassThru
+            try {
+                $first | Should -Not -BeNullOrEmpty
+                [object]::ReferenceEquals($first, $second) | Should -BeTrue
+            }
+            finally { $Script:IncrementalStateManager.StopAutoSave() }
+        }
+
         It 'ApplicationState.RecordMetric works without the optional success argument' {
             $state = [ApplicationState]::new()
             { $state.RecordMetric('unit-test', 4.2) } | Should -Not -Throw

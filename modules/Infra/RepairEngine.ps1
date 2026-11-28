@@ -30,6 +30,41 @@ function Invoke-ApplicationRepair {
         $repairCommandParts.Add('--id')
         $repairCommandParts.Add($Application.PackageId)
         $repairCommandParts.Add('--exact')
+
+        $source = [string]$Application.Source
+        if ([string]::IsNullOrWhiteSpace($source) -or $source.Trim().Equals('unknown', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $source = 'winget'
+        }
+        $repairCommandParts.Add('--source')
+        $repairCommandParts.Add($source.Trim())
+
+        $versionToUse = $null
+        $registryPinFound = $false
+        if ($Script:State -and $Script:State.PinRegistry) {
+            foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
+                if ([string]$pinKey -eq [string]$Application.PackageId) {
+                    $registryPinFound = $true
+                    $versionToUse = [string]$Script:State.PinRegistry[$pinKey]
+                    break
+                }
+            }
+        }
+        if (-not $registryPinFound) {
+            if ($Application.PSObject.Properties['PinnedVersion'] -and -not [string]::IsNullOrWhiteSpace([string]$Application.PinnedVersion)) {
+                $versionToUse = ([string]$Application.PinnedVersion).Trim()
+            }
+            elseif (Get-Command -Name Get-PinnedVersion -ErrorAction SilentlyContinue) {
+                $versionToUse = Get-PinnedVersion -PackageId $Application.PackageId
+            }
+            if ([string]::IsNullOrWhiteSpace($versionToUse) -and -not [string]::IsNullOrWhiteSpace([string]$Application.DesiredVersion)) {
+                $versionToUse = ([string]$Application.DesiredVersion).Trim()
+            }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($versionToUse)) {
+            $repairCommandParts.Add('--version')
+            $repairCommandParts.Add($versionToUse.Trim())
+        }
+
         $repairCommandParts.Add('--silent')
         $repairCommandParts.Add('--disable-interactivity')
         if ($Force) { $repairCommandParts.Add('--force') }

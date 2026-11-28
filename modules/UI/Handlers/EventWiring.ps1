@@ -73,6 +73,76 @@ function Register-EventHandlers {
 
 }
 
+function Start-ApplicationImport {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$FilePath)
+
+    $job = $null
+    $timer = $null
+    try {
+        $packageCount = Get-WinGetImportPackageCount -FilePath $FilePath
+        if ($packageCount -le 0) {
+            [System.Windows.MessageBox]::Show("The selected file contains no packages to import.", "Nothing to Import", "OK", "Information")
+            return
+        }
+        $confirm = [System.Windows.MessageBox]::Show(
+            "Import and install $packageCount package(s) from:`n$FilePath`n`nContinue?",
+            "Confirm Package Import", "YesNo", "Warning")
+        if ($confirm -ne "Yes") { return }
+
+        Show-Progress -Message "Importing $packageCount package(s)..."
+        $moduleRoot = Get-BackgroundModuleRootAbsolute
+        $job = Start-Job -ScriptBlock {
+            param($ModuleRoot, $ImportPath)
+            foreach ($module in @(
+                'Core/Types.ps1','Core/State.ps1','Observability/Observability.ps1','Core/Utilities.ps1',
+                'Infra/Parser.ps1','Infra/WinGet.ps1','App/Security.ps1','App/Services.ps1'
+            )) {
+                . (Join-Path $ModuleRoot $module)
+            }
+            return Import-WinGetPackages -FilePath $ImportPath
+        } -ArgumentList $moduleRoot, $FilePath
+        Register-UiBackgroundJob -Job $job -Name 'ApplicationImport' | Out-Null
+
+        $timer = New-Object System.Windows.Threading.DispatcherTimer
+        $timer.Interval = [TimeSpan]::FromMilliseconds(200)
+        $timer.Tag = [PSCustomObject]@{ Job = $job; FilePath = $FilePath; PackageCount = $packageCount }
+        $timer.Add_Tick({
+            $context = $this.Tag
+            if ($context.Job.State -notin @('Completed','Failed','Stopped')) { return }
+            $this.Stop()
+            try {
+                $result = Receive-Job -Job $context.Job -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($result -and $result.Success) {
+                    [System.Windows.MessageBox]::Show("Import completed successfully.`n`nFile: $($context.FilePath)", "Import Complete", "OK", "Information")
+                    [void](Start-ApplicationDatabaseBackgroundRefresh -ReasonMessage "Refreshing application database after import..." -ShowProgressIndicator)
+                }
+                else {
+                    $message = if ($result -and $result.ErrorMessage) { $result.ErrorMessage } else { 'Import failed.' }
+                    [System.Windows.MessageBox]::Show("Import failed:`n$message", "Import Error", "OK", "Error")
+                }
+            }
+            catch {
+                Write-LogMessage "Import failed: $($_.Exception.Message)" -Level Error
+            }
+            finally {
+                Unregister-UiBackgroundJob -Job $context.Job
+                Remove-Job -Job $context.Job -Force -ErrorAction SilentlyContinue
+                Hide-Progress
+            }
+        })
+        $timer.Start()
+    }
+    catch {
+        if ($job) {
+            try { Stop-Job -Job $job -ErrorAction SilentlyContinue; Remove-Job -Job $job -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        if ($timer) { try { $timer.Stop() } catch {} }
+        Hide-Progress
+        Write-LogMessage "Unable to start import: $($_.Exception.Message)" -Level Error
+    }
+}
+
 <#
 .SYNOPSIS
     Registers click and interaction handlers for all UI buttons.
@@ -96,25 +166,7 @@ function Register-ButtonHandlers {
             Title = "Import Packages from Winget Export"
         }
         if ($dialog.ShowDialog()) {
-            Show-Progress -Message "Importing packages..."
-            $result = Import-WinGetPackages -FilePath $dialog.FileName
-            Hide-Progress
-            if ($result.Success) {
-                [System.Windows.MessageBox]::Show(
-                    "Import completed successfully.`n`nFile: $($dialog.FileName)",
-                    "Import Complete",
-                    "OK",
-                    "Information"
-                )
-                [void](Start-ApplicationDatabaseBackgroundRefresh -ReasonMessage "Refreshing application database after import..." -ShowProgressIndicator)
-            } else {
-                [System.Windows.MessageBox]::Show(
-                    "Import failed: $($result.ErrorMessage)",
-                    "Import Error",
-                    "OK",
-                    "Error"
-                )
-            }
+            Start-ApplicationImport -FilePath $dialog.FileName
         }
     })
 

@@ -7,6 +7,53 @@
     or deleted here. Use Show-OfflineInstallerCacheDialog in Infra/CacheManager.ps1 for the
     project offline installer cache.
 #>
+function Get-CacheDirectorySnapshot {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$CacheDir)
+
+    try {
+        if (-not (Test-Path -LiteralPath $CacheDir)) {
+            return [PSCustomObject]@{ Success = $true; SizeMB = 0; Installers = @(); ErrorMessage = $null }
+        }
+        $allFiles = @(Get-ChildItem -LiteralPath $CacheDir -Recurse -File -Force -ErrorAction Stop)
+        $totalBytes = ($allFiles | Measure-Object -Property Length -Sum).Sum
+        if ($null -eq $totalBytes) { $totalBytes = 0 }
+        $installerExtensions = @('.exe', '.msi', '.msix', '.appx', '.zip')
+        $installers = @(
+            $allFiles |
+                Where-Object { $installerExtensions -contains $_.Extension.ToLowerInvariant() } |
+                Sort-Object LastWriteTime -Descending |
+                Select-Object Name, FullName,
+                    @{ Name = 'SizeMB'; Expression = { [Math]::Round($_.Length / 1MB, 2) } },
+                    @{ Name = 'LastModified'; Expression = { $_.LastWriteTime } }
+        )
+        return [PSCustomObject]@{
+            Success = $true
+            SizeMB = [Math]::Round($totalBytes / 1MB, 2)
+            Installers = $installers
+            ErrorMessage = $null
+        }
+    }
+    catch {
+        return [PSCustomObject]@{ Success = $false; SizeMB = 0; Installers = @(); ErrorMessage = $_.Exception.Message }
+    }
+}
+
+function Start-CacheDirectorySnapshotJob {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$CacheDir,
+        [string]$ModuleRoot = $Script:ModuleRootAbsolute
+    )
+
+    if ([string]::IsNullOrWhiteSpace($ModuleRoot)) { throw 'Module root is required for the cache snapshot job.' }
+    return Start-Job -ScriptBlock {
+        param($ModuleRoot, $CacheDir)
+        . (Join-Path $ModuleRoot 'UI/Handlers/CacheDialog.ps1')
+        return Get-CacheDirectorySnapshot -CacheDir $CacheDir
+    } -ArgumentList $moduleRoot, $CacheDir
+}
+
 function Show-CacheDialog {
     [CmdletBinding()]
     param()
@@ -85,49 +132,7 @@ function Show-CacheDialog {
             $refreshBtn.IsEnabled = $false
             $clearBtn.IsEnabled = $false
 
-            $cacheRefreshJob = Start-Job -ScriptBlock {
-                param([string]$CacheDir)
-
-                try {
-                    if (-not (Test-Path -LiteralPath $CacheDir)) {
-                        return [PSCustomObject]@{
-                            Success = $true
-                            SizeMB = 0
-                            Installers = @()
-                            ErrorMessage = $null
-                        }
-                    }
-
-                    $allFiles = @(Get-ChildItem -LiteralPath $CacheDir -Recurse -File -Force -ErrorAction SilentlyContinue)
-                    $totalBytes = ($allFiles | Measure-Object -Property Length -Sum).Sum
-                    if ($null -eq $totalBytes) { $totalBytes = 0 }
-
-                    $installerExtensions = @('.exe', '.msi', '.msix', '.appx', '.zip')
-                    $installers = @(
-                        $allFiles |
-                            Where-Object { $installerExtensions -contains $_.Extension.ToLowerInvariant() } |
-                            Sort-Object LastWriteTime -Descending |
-                            Select-Object Name, FullName,
-                                @{ Name = 'SizeMB'; Expression = { [Math]::Round($_.Length / 1MB, 2) } },
-                                @{ Name = 'LastModified'; Expression = { $_.LastWriteTime } }
-                    )
-
-                    return [PSCustomObject]@{
-                        Success = $true
-                        SizeMB = [Math]::Round($totalBytes / 1MB, 2)
-                        Installers = $installers
-                        ErrorMessage = $null
-                    }
-                }
-                catch {
-                    return [PSCustomObject]@{
-                        Success = $false
-                        SizeMB = 0
-                        Installers = @()
-                        ErrorMessage = $_.Exception.Message
-                    }
-                }
-            } -ArgumentList $cacheDirValue.Text
+            $cacheRefreshJob = Start-CacheDirectorySnapshotJob -CacheDir $cacheDirValue.Text -ModuleRoot (Get-BackgroundModuleRootAbsolute)
             $cacheWindow.Tag.Job = $cacheRefreshJob
 
             $cacheRefreshTimer = New-Object System.Windows.Threading.DispatcherTimer
@@ -188,24 +193,10 @@ function Show-CacheDialog {
                 [System.Windows.MessageBoxResult]::No
             )
             if ($result -eq [System.Windows.MessageBoxResult]::Yes) {
-                $clearResult = Clear-InstallerCache -Force
-                & $startCacheRefresh
-                if ($clearResult) {
-                    [System.Windows.MessageBox]::Show(
-                        "Installer cache cleared successfully.",
-                        "Cache Cleared",
-                        "OK",
-                        "Information"
-                    )
-                }
-                else {
-                    [System.Windows.MessageBox]::Show(
-                        "Some downloaded installers could not be removed (an installation may still be using them). See the log for details.",
-                        "Cache Not Fully Cleared",
-                        "OK",
-                        "Warning"
-                    )
-                }
+                Start-ToolsMutation -Command 'Clear-InstallerCache' -Parameters @{ Force = $true } -TriggerButton $clearBtn `
+                    -SuccessMessage 'Installer cache cleared successfully.' `
+                    -FailureMessage 'Some downloaded installers could not be removed (an installation may still be using them). See the log for details.' `
+                    -OnSuccess { & $startCacheRefresh }
             }
         })
 

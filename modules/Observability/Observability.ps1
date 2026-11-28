@@ -72,35 +72,55 @@ catch {
 
 }
 
+function Remove-ObservabilityFilesBeyondLimit {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$Filter,
+        [Parameter(Mandatory)][int]$MaxFiles,
+        [AllowNull()][string]$KeepPath,
+        [int64]$MaxBytes = 0
+    )
+
+    if (-not (Test-Path -LiteralPath $Directory -PathType Container)) { return }
+    $keepFullPath = if ($KeepPath) { [System.IO.Path]::GetFullPath($KeepPath) } else { $null }
+    $retained = 0
+    $files = Get-ChildItem -LiteralPath $Directory -Filter $Filter -File -ErrorAction SilentlyContinue |
+        Sort-Object -Property LastWriteTime, Name -Descending
+    foreach ($file in $files) {
+        if ($MaxBytes -gt 0 -and $file.Length -gt $MaxBytes) {
+            Limit-Utf8FileBytes -Path $file.FullName -MaxBytes $MaxBytes
+        }
+        if ($keepFullPath -and [string]::Equals($file.FullName, $keepFullPath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $retained++
+        if ($retained -ge $MaxFiles) {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 <#
 .SYNOPSIS
-    Performs log rotation for observability event files.
-
+    Performs log rotation for observability event and summary files.
 .DESCRIPTION
-    Deletes old event log files beyond the configured maximum count (MaxLogFiles).
-    Ensures only the most recent log files are retained to manage disk usage.
+    Retains at most MaxLogFiles files in each location and never removes the active file.
 #>
 function Invoke-ObservabilityLogRotation {
     [CmdletBinding()]
     param()
 
 try {
-    $directory = $Script:State.Observability.LogDirectory
-    if (-not $directory -or -not (Test-Path $directory)) {
-        return
+    $maxLogFiles = [Math]::Max(5, [int]$Script:State.Observability.MaxLogFiles)
+    $maxBytes = Get-WinGetTextLogLimitBytes
+    $eventDirectory = $Script:State.Observability.LogDirectory
+    if ($eventDirectory) {
+        Remove-ObservabilityFilesBeyondLimit -Directory $eventDirectory -Filter 'events-*.jsonl' -MaxFiles $maxLogFiles -KeepPath $Script:State.Observability.EventLogPath -MaxBytes $maxBytes
     }
 
-    $maxLogFiles = [int]$Script:State.Observability.MaxLogFiles
-    if ($maxLogFiles -lt 5) {
-        $maxLogFiles = 5
-    }
-
-    $eventFiles = Get-ChildItem -Path $directory -Filter "events-*.jsonl" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
-    if ($eventFiles.Count -gt $maxLogFiles) {
-        $filesToDelete = $eventFiles | Select-Object -Skip $maxLogFiles
-        foreach ($file in $filesToDelete) {
-            Remove-Item -Path $file.FullName -Force -ErrorAction SilentlyContinue
-        }
+    $summaryPath = $Script:State.Observability.SummaryPath
+    if (-not [string]::IsNullOrWhiteSpace($summaryPath)) {
+        Remove-ObservabilityFilesBeyondLimit -Directory (Split-Path -Parent $summaryPath) -Filter 'summary-*.json' -MaxFiles $maxLogFiles -KeepPath $summaryPath -MaxBytes $maxBytes
     }
 }
 catch {
@@ -111,7 +131,7 @@ catch {
 
 function Switch-ObservabilityEventLogIfNeeded {
     [CmdletBinding()]
-    param()
+    param([int64]$IncomingBytes = 0)
 
     try {
         if (-not $Script:State.Observability.Initialized) {
@@ -132,7 +152,8 @@ function Switch-ObservabilityEventLogIfNeeded {
         }
 
         $currentLog = Get-Item -Path $eventLogPath -ErrorAction SilentlyContinue
-        if (-not $currentLog -or $currentLog.Length -lt $maxBytes) {
+        if (-not $currentLog -or $currentLog.Length -eq 0 -or
+            (($currentLog.Length -lt $maxBytes) -and ($currentLog.Length + $IncomingBytes -le $maxBytes))) {
             return
         }
 
@@ -305,8 +326,10 @@ function Protect-ObservabilityText {
     }
 
     $redacted = $Text
-    $redacted = $redacted -replace '(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)[^\s;]+', '$1<redacted>'
-    $redacted = $redacted -replace '(?i)((?:token|password|secret|apikey|api_key|access_token)\s*[=:]\s*)[^\s;]+', '$1<redacted>'
+    $redacted = $redacted -replace '(?i)(Authorization\s*:\s*(?:Bearer|Basic)\s+)\S+', '$1<redacted>'
+    $redacted = $redacted -replace '(?im)(\bAuthorization\s*:(?!\s*(?:Bearer|Basic)\s)\s*)[^\r\n]+', '$1<redacted>'
+    $redacted = $redacted -replace '(?im)(\b(?:Set-Cookie|Cookie|Cookies)\s*:\s*)[^\r\n]+', '$1<redacted>'
+    $redacted = $redacted -replace '(?i)((?<![\w-])(?:[\w]+[._-])*(?:client[_-]?secret|db[_-]?password|refresh[_-]?token|x[_-]?api[_-]?key|api[_-]?key|token|password|passwd|pwd|secret|access[_-]?token|cookie|cookies|set[_-]?cookie|authorization(?!\s*[=:]\s*(?:Bearer|Basic)\s))\s*[=:]\s*)(?:"[^"]*"\S*|''[^'']*''\S*|\S+)', '$1<redacted>'
     $redacted = $redacted -replace '(?i)(https?://)([^:/\s]+):([^@\s]+)@', '$1$2:<redacted>@'
     # Replace the operator's profile path so script paths / usernames captured in stack
     # traces or file paths do not leak the account name into the observability log.
@@ -327,17 +350,55 @@ function ConvertTo-ObservabilitySafeData {
     if ($Value -is [string]) {
         return Protect-ObservabilityText -Text $Value
     }
+    $isSensitiveKey = {
+        param($Key)
+        return [string]$Key -match '(?i)(password|passwd|pwd|token|secret|x[-_]?api[-_]?key|api[-_]?key|access_token|authorization|cookie|credential)'
+    }
+
     if ($Value -is [System.Collections.IDictionary]) {
         $copy = @{}
         foreach ($key in $Value.Keys) {
-            $copy[$key] = ConvertTo-ObservabilitySafeData -Value $Value[$key]
+            if (& $isSensitiveKey $key) { $copy[$key] = '<redacted>' }
+            else { $copy[$key] = ConvertTo-ObservabilitySafeData -Value $Value[$key] }
+        }
+        return $copy
+    }
+    if ($Value -is [PSCustomObject]) {
+        $copy = [PSCustomObject]@{}
+        foreach ($property in $Value.PSObject.Properties) {
+            $safeValue = if (& $isSensitiveKey $property.Name) { '<redacted>' }
+                         else { ConvertTo-ObservabilitySafeData -Value $property.Value }
+            $copy | Add-Member -MemberType NoteProperty -Name $property.Name -Value $safeValue
         }
         return $copy
     }
     if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {
         return @($Value | ForEach-Object { ConvertTo-ObservabilitySafeData -Value $_ })
     }
+    if ($Value -isnot [string] -and $Value -isnot [System.ValueType]) {
+        $copy = [PSCustomObject]@{}
+        foreach ($property in $Value.PSObject.Properties) {
+            $safeValue = $null
+            try {
+                $safeValue = if (& $isSensitiveKey $property.Name) { '<redacted>' }
+                             else { ConvertTo-ObservabilitySafeData -Value $property.Value }
+            }
+            catch { $safeValue = '<redacted>' }
+            $copy | Add-Member -MemberType NoteProperty -Name $property.Name -Value $safeValue
+        }
+        return $copy
+    }
     return $Value
+}
+
+function Close-Observability {
+    [CmdletBinding()]
+    param()
+
+    if ($Script:ObservabilityMutex) {
+        $Script:ObservabilityMutex.Dispose()
+        $Script:ObservabilityMutex = $null
+    }
 }
 
 function Write-ObservabilityEvent {
@@ -359,14 +420,16 @@ if ([string]::IsNullOrWhiteSpace($Script:State.Observability.EventLogPath)) {
 }
 
 try {
-    Switch-ObservabilityEventLogIfNeeded
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $userHash = [System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes([Environment]::UserName))).Replace('-','').Substring(0,16) }
+    finally { $sha.Dispose() }
     $eventRecord = [PSCustomObject]@{
         SchemaVersion  = 1
         TimestampUtc   = [datetime]::UtcNow.ToString('o')
         SessionId      = $Script:State.Observability.SessionId
         CorrelationId  = Get-CurrentCorrelationId
         ProcessId      = $PID
-        UserHash       = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes([Environment]::UserName))).Replace('-','').Substring(0,16)
+        UserHash       = $userHash
         MachineName    = $env:COMPUTERNAME
         EventType      = $EventType
         Level          = $Level
@@ -383,7 +446,11 @@ try {
     try {
         $mutexAcquired = $mutex.WaitOne(1000)
         if ($mutexAcquired) {
-            Add-Content -LiteralPath $Script:State.Observability.EventLogPath -Value $eventJson -Encoding UTF8 -ErrorAction Stop
+            $eventEntry = $eventJson + [Environment]::NewLine
+            $incomingBytes = [System.Text.Encoding]::UTF8.GetByteCount($eventEntry)
+            Switch-ObservabilityEventLogIfNeeded -IncomingBytes $incomingBytes
+            Write-Utf8BoundedAppend -Path $Script:State.Observability.EventLogPath -Content $eventEntry -MaxBytes (Get-WinGetTextLogLimitBytes)
+            Invoke-ObservabilityLogRotation
         }
         else {
             Write-Debug "Observability mutex timed out; event dropped to avoid corrupting the log."
@@ -508,7 +575,24 @@ if (-not $Script:State.Observability.Initialized -or [string]::IsNullOrWhiteSpac
 try {
     $snapshot = Get-OperationalKpiSnapshot
     $json = $snapshot | ConvertTo-Json -Depth 6
-    Write-Utf8NoBomFile -Path $Script:State.Observability.SummaryPath -Content $json
+    if (-not $Script:ObservabilityMutex) {
+        $Script:ObservabilityMutex = [System.Threading.Mutex]::new($false, "Local\WinGetAppManager_$PID`_Observability")
+    }
+    $mutex = $Script:ObservabilityMutex
+    $mutexAcquired = $false
+    try {
+        $mutexAcquired = $mutex.WaitOne(1000)
+        if ($mutexAcquired) {
+            Write-Utf8NoBomFile -Path $Script:State.Observability.SummaryPath -Content $json -MaxBytes (Get-WinGetTextLogLimitBytes)
+            Invoke-ObservabilityLogRotation
+        }
+        else {
+            Write-Debug "Observability mutex timed out; KPI snapshot dropped."
+        }
+    }
+    finally {
+        if ($mutexAcquired) { $mutex.ReleaseMutex() }
+    }
 }
 catch {
     Write-Debug "Failed to export KPI snapshot: $($_.Exception.Message)"

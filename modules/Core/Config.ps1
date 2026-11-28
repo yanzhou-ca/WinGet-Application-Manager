@@ -241,6 +241,51 @@ return @{
     ensuring all default categories are preserved. Creates a new settings file with
     defaults if none exists.
 #>
+function Read-SettingsFileBounded {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Path)
+
+    $stream = [System.IO.FileStream]::new(
+        $Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+        ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+    $reader = $null
+    try {
+        if ($stream.Length -gt 10MB) { throw 'Settings file exceeds the 10 MiB limit.' }
+        $reader = [System.IO.StreamReader]::new($stream, (New-Object System.Text.UTF8Encoding($false)))
+        return $reader.ReadToEnd()
+    }
+    finally {
+        if ($reader) { $reader.Dispose() } else { $stream.Dispose() }
+    }
+}
+
+function Test-SettingsJsonShape {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$JsonObject)
+
+    if (-not $JsonObject.PSObject.Properties['CategoryMappings']) { return $true }
+    $mappings = $JsonObject.CategoryMappings
+    if ($mappings -isnot [System.Management.Automation.PSCustomObject] -and
+        $mappings -isnot [System.Collections.IDictionary]) {
+        throw 'CategoryMappings must be a JSON object.'
+    }
+    foreach ($property in @($mappings.PSObject.Properties)) {
+        if ($property.Value -isnot [System.Array]) {
+            throw "CategoryMappings.$($property.Name) must be an array of strings."
+        }
+        foreach ($keyword in @($property.Value)) {
+            if ($keyword -isnot [string]) { throw "CategoryMappings.$($property.Name) contains a non-string value." }
+        }
+    }
+    if ($JsonObject.PSObject.Properties['DeletedCategories'] -and $null -ne $JsonObject.DeletedCategories) {
+        if ($JsonObject.DeletedCategories -isnot [System.Array]) { throw 'DeletedCategories must be an array of strings.' }
+        foreach ($category in @($JsonObject.DeletedCategories)) {
+            if ($category -isnot [string]) { throw 'DeletedCategories contains a non-string value.' }
+        }
+    }
+    return $true
+}
+
 function Get-ApplicationSettings {
 [CmdletBinding()]
 [OutputType([System.Collections.Hashtable])]
@@ -249,7 +294,7 @@ param()
 Write-Debug "Loading application settings."
 $defaultSettings = Get-DefaultSettings
 
-if (-not (Test-Path $Script:State.SettingsFilePath)) {
+if (-not (Test-Path -LiteralPath $Script:State.SettingsFilePath)) {
     Write-Debug "No settings file found. Creating one with default values at $($Script:State.SettingsFilePath)."
     Save-Settings -Settings $defaultSettings
     return $defaultSettings
@@ -257,18 +302,15 @@ if (-not (Test-Path $Script:State.SettingsFilePath)) {
 
 try {
     Write-Debug "Loading existing settings file from $($Script:State.SettingsFilePath)."
-    # Save-Settings writes UTF-8 without a BOM; Windows PowerShell 5.1 reads BOM-less files as ANSI
-    # unless told otherwise, which turned CJK / accented keywords into mojibake on every load.
-    $content = Get-Content -Path $Script:State.SettingsFilePath -Raw -Encoding UTF8 -ErrorAction Stop
+    $content = Read-SettingsFileBounded -Path $Script:State.SettingsFilePath
     $jsonObj = $content | ConvertFrom-Json -ErrorAction Stop
+    $null = Test-SettingsJsonShape -JsonObject $jsonObj
 
-    # Default categories the user deleted on purpose; they must not be merged back in below.
     $deletedCategories = @()
     if ($jsonObj.PSObject.Properties['DeletedCategories'] -and $null -ne $jsonObj.DeletedCategories) {
-        $deletedCategories = @($jsonObj.DeletedCategories | ForEach-Object { [string]$_ })
+        $deletedCategories = @($jsonObj.DeletedCategories)
     }
 
-    # Convert PSCustomObject to hashtable for PS 5.1 compatibility
     $userSettings = @{}
     if ($jsonObj.PSObject.Properties['CategoryMappings']) {
         $userSettings['CategoryMappings'] = @{}
@@ -313,51 +355,107 @@ catch {
 #>
 function Save-Settings {
 [CmdletBinding()]
-param([Parameter(Mandatory)][hashtable]$Settings)
+param([Parameter(Mandatory)][hashtable]$Settings, [switch]$PassThru)
 
 $tempFile = $null
+$mutex = $null
+$acquired = $false
 try {
     Write-Debug "Saving application settings to $($Script:State.SettingsFilePath)."
     $Script:State.SettingsFilePath = Test-SafePathPolicy -Path $Script:State.SettingsFilePath -AllowNonExisting
     $directory = Split-Path $Script:State.SettingsFilePath
-    if (-not (Test-Path $directory)) {
+    if (-not (Test-Path -LiteralPath $directory)) {
         $null = New-Item -Path $directory -ItemType Directory -Force
     }
 
-    $tempFile = "$($Script:State.SettingsFilePath).tmp.$PID"
-
-    # Check for symlink attacks: ensure the settings directory is a real directory
-    $settingsDir = Split-Path $Script:State.SettingsFilePath
-    $dirInfo = Get-Item $settingsDir -Force -ErrorAction SilentlyContinue
-    if ($dirInfo -and ($dirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+    $settingsDir = Get-Item -LiteralPath $directory -Force -ErrorAction Stop
+    if ($settingsDir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         throw "Settings directory is a symlink/junction, which may indicate a security issue. Aborting save."
     }
 
-    # Record which built-in categories are absent so Get-ApplicationSettings does not re-merge
-    # them on the next load (the grid lets users delete rows; the defaults would silently return).
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try { $key = [BitConverter]::ToString($sha256.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Script:State.SettingsFilePath.ToUpperInvariant()))).Replace('-', '') }
+    finally { $sha256.Dispose() }
+    $mutex = [System.Threading.Mutex]::new($false, "WinGetAppManagerSettings_$key")
+    try { $acquired = $mutex.WaitOne([TimeSpan]::FromSeconds(30)) }
+    catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+    if (-not $acquired) { throw 'Timed out waiting for the settings lock.' }
+
     $toSave = @{}
     foreach ($settingKey in $Settings.Keys) { $toSave[$settingKey] = $Settings[$settingKey] }
-    if ($Settings.ContainsKey('CategoryMappings') -and $Settings.CategoryMappings -is [System.Collections.IDictionary]) {
-        $builtIn = (Get-DefaultSettings).CategoryMappings
-        $toSave['DeletedCategories'] = @($builtIn.Keys | Where-Object { -not $Settings.CategoryMappings.Contains($_) } | Sort-Object)
+    $deleted = [System.Collections.Generic.List[string]]::new()
+    $mergedMappings = @{}
+    if (Test-Path -LiteralPath $Script:State.SettingsFilePath) {
+        try {
+            $existingJson = (Read-SettingsFileBounded -Path $Script:State.SettingsFilePath) | ConvertFrom-Json -ErrorAction Stop
+            $null = Test-SettingsJsonShape -JsonObject $existingJson
+            foreach ($property in @($existingJson.CategoryMappings.PSObject.Properties)) {
+                $mergedMappings[$property.Name] = @($property.Value)
+            }
+            if ($existingJson.PSObject.Properties['DeletedCategories']) {
+                foreach ($category in @($existingJson.DeletedCategories)) { if ($category -is [string]) { [void]$deleted.Add($category) } }
+            }
+        }
+        catch {
+            Write-Debug "Existing settings could not be merged: $($_.Exception.Message)"
+        }
     }
+
+    if ($Settings.ContainsKey('CategoryMappings')) {
+        if ($Settings.CategoryMappings -isnot [System.Collections.IDictionary]) { throw 'CategoryMappings must be a dictionary.' }
+        foreach ($key in @($Settings.CategoryMappings.Keys)) {
+            $value = $Settings.CategoryMappings[$key]
+            if ($value -isnot [System.Array]) { throw "CategoryMappings.$key must be an array of strings." }
+            foreach ($keyword in @($value)) { if ($keyword -isnot [string]) { throw "CategoryMappings.$key contains a non-string value." } }
+            $mergedMappings[$key] = @($value)
+        }
+        $builtIn = (Get-DefaultSettings).CategoryMappings
+        foreach ($category in @($builtIn.Keys)) {
+            if (-not $Settings.CategoryMappings.Contains($category)) { [void]$deleted.Add($category) }
+        }
+    }
+    if ($Settings.ContainsKey('DeletedCategories')) {
+        foreach ($category in @($Settings.DeletedCategories)) { if ($category -is [string]) { [void]$deleted.Add($category) } }
+    }
+    if ($Settings.ContainsKey('CategoryMappings')) {
+        foreach ($category in @($deleted)) { [void]$mergedMappings.Remove($category) }
+        $toSave['CategoryMappings'] = $mergedMappings
+    }
+    $toSave['DeletedCategories'] = @($deleted | Sort-Object -Unique)
 
     $json = $toSave | ConvertTo-Json -Depth 10
-    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
-    [System.IO.File]::WriteAllText($tempFile, $json, $utf8NoBom)
+    $tempFile = $Script:State.SettingsFilePath + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    $stream = [System.IO.FileStream]::new($tempFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    $writer = [System.IO.StreamWriter]::new($stream, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        $writer.Write($json)
+        $writer.Flush()
+        $stream.Flush($true)
+    }
+    finally {
+        $writer.Dispose()
+        $stream.Dispose()
+    }
 
-    if (Test-Path $Script:State.SettingsFilePath) {
+    if (Test-Path -LiteralPath $Script:State.SettingsFilePath) {
         $backupFile = "$($Script:State.SettingsFilePath).bak"
-        Copy-Item -Path $Script:State.SettingsFilePath -Destination $backupFile -Force -ErrorAction SilentlyContinue
+        Copy-Item -LiteralPath $Script:State.SettingsFilePath -Destination $backupFile -Force -ErrorAction Stop
     }
     Move-Item -LiteralPath $tempFile -Destination $Script:State.SettingsFilePath -Force -ErrorAction Stop
+    $tempFile = $null
     Write-Debug "Settings saved successfully (atomic write)."
+    if ($PassThru) { return $true }
 }
 catch {
     if ($tempFile -and (Test-Path -LiteralPath $tempFile)) {
         Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
     }
     Write-LogMessage "Failed to save settings: $($_.Exception.Message)" -Level Error -ShowPopup $true
+    if ($PassThru) { return $false }
+}
+finally {
+    if ($acquired) { $mutex.ReleaseMutex() }
+    if ($mutex) { $mutex.Dispose() }
 }
 
 }
@@ -705,12 +803,13 @@ try {
                 return
             }
 
+            $saved = Save-Settings -Settings @{ CategoryMappings = $newMappings } -PassThru
+            if (-not $saved) { return }
             $Script:State.CategoryMappings = $newMappings
             Initialize-CategoryPatterns -CategoryMappings $newMappings
-            Save-Settings -Settings @{ CategoryMappings = $newMappings }
 
             Write-LogMessage "Settings applied successfully." -Level Success
-            Update-ApplicationDatabase
+            [void](Start-ApplicationDatabaseBackgroundRefresh -ReasonMessage "Refreshing application database after settings changes..." -ShowProgressIndicator)
         }
         catch {
             Write-LogMessage "Error applying settings: $($_.Exception.Message)" -Level Error -ShowPopup $true
@@ -762,12 +861,13 @@ try {
                 return
             }
 
+            $saved = Save-Settings -Settings @{ CategoryMappings = $newMappings } -PassThru
+            if (-not $saved) { return }
             $Script:State.CategoryMappings = $newMappings
             Initialize-CategoryPatterns -CategoryMappings $newMappings
-            Save-Settings -Settings @{ CategoryMappings = $newMappings }
 
             Write-LogMessage "Settings saved. Refreshing database to apply new rules." -Level Success
-            Update-ApplicationDatabase
+            [void](Start-ApplicationDatabaseBackgroundRefresh -ReasonMessage "Refreshing application database after settings changes..." -ShowProgressIndicator)
             $settingsWindow.DialogResult = $true
             $settingsWindow.Close()
         }

@@ -139,7 +139,9 @@ function Merge-ApplicationDatabaseResults {
         [bool]$DiscoverySucceeded = $true
     )
     if (-not $DiscoveredApps) { $DiscoveredApps = @() }
+    $updateQuerySucceeded = $null -ne $UpdateCandidates
     if (-not $UpdateCandidates) { $UpdateCandidates = @{} }
+    $previousApplications = $Script:State.AllApplications
     $newDatabase = @{}
     if (-not $DiscoverySucceeded) {
         # Discovery FAILED (winget error/timeout), which is different from a genuinely empty list.
@@ -154,6 +156,11 @@ function Merge-ApplicationDatabaseResults {
     foreach ($rawApp in $DiscoveredApps) {
         $app = ConvertTo-DatabaseApplicationInfo -Application $rawApp
         if (-not $app -or [string]::IsNullOrWhiteSpace($app.PackageId)) { continue }
+        if (-not $updateQuerySucceeded -and $previousApplications.ContainsKey($app.PackageId)) {
+            $previous = $previousApplications[$app.PackageId]
+            Set-ApplicationObjectProperty -Application $app -PropertyName 'HasUpdate' -Value $previous.HasUpdate
+            Set-ApplicationObjectProperty -Application $app -PropertyName 'AvailableVersion' -Value $previous.AvailableVersion
+        }
         if ($UpdateCandidates.ContainsKey($app.PackageId)) {
             Set-ApplicationObjectProperty -Application $app -PropertyName 'HasUpdate' -Value $true
             Set-ApplicationObjectProperty -Application $app -PropertyName 'AvailableVersion' -Value $UpdateCandidates[$app.PackageId]

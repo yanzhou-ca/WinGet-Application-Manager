@@ -67,6 +67,32 @@ Describe 'Invoke-WinGetCommand circuit breaker accounting' {
         (Test-CircuitBreaker).State | Should -Be 'Open'
     }
 
+    It 'retries transient async failures and records the final breaker outcome' {
+        $job = Start-Job { }
+        try {
+            Mock Start-WinGetAsyncJob { $job }
+            $script:asyncReceiveCount = 0
+            Mock Receive-WinGetAsyncJob {
+                $script:asyncReceiveCount++
+                if ($script:asyncReceiveCount -eq 1) {
+                    @{ Success = $false; ExitCode = -1; Output = ''; ErrorMessage = 'network unavailable' }
+                }
+                else {
+                    @{ Success = $true; ExitCode = 0; Output = 'ok'; ErrorMessage = '' }
+                }
+            }
+
+            $result = Invoke-WinGetCommand -Arguments @('search', 'x') -Async -RetryCount 1 -RetryDelaySeconds 0
+
+            $result.Success | Should -BeTrue
+            $script:asyncReceiveCount | Should -Be 2
+            (Test-CircuitBreaker).State | Should -Be 'Closed'
+        }
+        finally {
+            Remove-Job -Job $job -Force -ErrorAction SilentlyContinue
+        }
+    }
+
     It 'a call refused because the breaker is already open does not extend the cooldown' {
         $opened = ([datetime]::UtcNow).AddSeconds(-30)
         Sync-CircuitBreakerState -CircuitBreaker @{ Failures = 5; LastFailure = $opened; IsOpen = $true; IsHalfOpen = $false }

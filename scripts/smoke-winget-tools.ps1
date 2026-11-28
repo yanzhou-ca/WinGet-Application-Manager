@@ -92,7 +92,7 @@ function Resolve-SmokeFilePath {
         throw "$Name path does not exist: $Path"
     }
 
-    return [System.IO.Path]::GetFullPath($Path)
+    return $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
 $results = [System.Collections.Generic.List[object]]::new()

@@ -137,7 +137,8 @@ param(
 [ValidateSet("All", "Pilot", "Stage", "Broad")]
 [string]$ConsoleRing = "All",
 
-[Parameter(HelpMessage = "Override ring percentage for console selection (1-100).")]
+[Parameter(HelpMessage = "Override ring percentage for console selection (0 = unset, 1-100).")]
+[ValidateRange(0, 100)]
 [int]$ConsoleRingPercent = 0,
 
 [Parameter(HelpMessage = "Optional checkpoint path for console apply resume workflow.")]
@@ -302,30 +303,95 @@ function Test-ModuleIntegrity {
     }
 
     $violations = [System.Collections.Generic.List[string]]::new()
+    $coverageViolations = [System.Collections.Generic.List[string]]::new()
     $checkedCount = 0
+    $manifestPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $diskPaths = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $rootFull = [System.IO.Path]::GetFullPath($ModuleRoot).TrimEnd('\')
+    $rootPrefix = $rootFull + [System.IO.Path]::DirectorySeparatorChar
 
+    $diskFiles = @(Get-ChildItem -LiteralPath $rootFull -Recurse -File -ErrorAction Stop |
+        Where-Object { $_.Extension -in @('.ps1', '.psm1', '.json') -and $_.Name -notlike '._*' })
+    foreach ($file in $diskFiles) {
+        $relative = $file.FullName.Substring($rootFull.Length + 1).Replace('\', '/')
+        [void]$diskPaths.Add($relative)
+    }
+
+    $entryIndex = 0
     foreach ($entry in @($manifest.Files)) {
-        if (-not $entry.PSObject.Properties['Path'] -or [string]::IsNullOrWhiteSpace([string]$entry.Path)) {
+        if ($null -eq $entry -or -not $entry.PSObject.Properties['Path'] -or
+            -not $entry.PSObject.Properties['Hash'] -or -not $entry.PSObject.Properties['Size']) {
+            [void]$coverageViolations.Add("Malformed manifest entry at index $entryIndex (Path, Hash and Size are required).")
+            $entryIndex++
             continue
         }
 
-        $relativePath = ([string]$entry.Path).Replace('/', [System.IO.Path]::DirectorySeparatorChar)
-        $fullPath = Join-Path $ModuleRoot $relativePath
-        if (Test-Path -LiteralPath $fullPath -PathType Leaf) {
-            $checkedCount++
-            $actualHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash
-            if ($actualHash -ne $entry.Hash) {
-                $expectedPrefix = if ($entry.Hash -and ([string]$entry.Hash).Length -ge 16) { ([string]$entry.Hash).Substring(0, 16) } else { [string]$entry.Hash }
-                $actualPrefix = if ($actualHash.Length -ge 16) { $actualHash.Substring(0, 16) } else { $actualHash }
-                [void]$violations.Add("Hash mismatch: $($entry.Path) [expected: $expectedPrefix... actual: $actualPrefix...]")
+        $relativePath = ([string]$entry.Path).Replace('\', '/')
+        if ([string]::IsNullOrWhiteSpace($relativePath) -or
+            [System.IO.Path]::IsPathRooted($relativePath) -or
+            $relativePath -match '(^|/)\.\.(/|$)') {
+            [void]$coverageViolations.Add("Unsafe manifest path at index ${entryIndex}: '$($entry.Path)'.")
+            $entryIndex++
+            continue
+        }
+
+        if (-not $manifestPaths.Add($relativePath)) {
+            [void]$coverageViolations.Add("Duplicate manifest path: $relativePath")
+            $entryIndex++
+            continue
+        }
+
+        $fullPath = [System.IO.Path]::GetFullPath((Join-Path $rootFull ($relativePath.Replace('/', '\'))))
+        if (-not $fullPath.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            [void]$coverageViolations.Add("Manifest path escapes the module root: $relativePath")
+            $entryIndex++
+            continue
+        }
+
+        $hashText = [string]$entry.Hash
+        $parsedSize = [long]0
+        if ($hashText -notmatch '^[0-9A-Fa-f]{64}$' -or
+            -not [long]::TryParse([string]$entry.Size, [ref]$parsedSize) -or $parsedSize -lt 0) {
+            [void]$coverageViolations.Add("Invalid hash or size in manifest entry: $relativePath")
+            $entryIndex++
+            continue
+        }
+
+        if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) {
+            if ($entry.PSObject.Properties['Required'] -and $entry.Required -eq $true) {
+                [void]$violations.Add("Missing required file: $relativePath")
+            }
+            else {
+                [void]$coverageViolations.Add("Manifest file is missing: $relativePath")
             }
         }
-        elseif ($entry.PSObject.Properties['Required'] -and $entry.Required -eq $true) {
-            [void]$violations.Add("Missing required file: $($entry.Path)")
+        else {
+            $checkedCount++
+            $file = Get-Item -LiteralPath $fullPath -ErrorAction Stop
+            if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                [void]$violations.Add("Module file is a reparse point: $relativePath")
+                continue
+            }
+            $actualHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256 -ErrorAction Stop).Hash
+            if ($actualHash -ne $hashText) {
+                $expectedPrefix = $hashText.Substring(0, 16)
+                $actualPrefix = if ($actualHash.Length -ge 16) { $actualHash.Substring(0, 16) } else { $actualHash }
+                [void]$violations.Add("Hash mismatch: $relativePath [expected: $expectedPrefix... actual: $actualPrefix...]")
+            }
+            if ($parsedSize -ne $file.Length) {
+                [void]$violations.Add("Size mismatch: $relativePath [expected: $parsedSize actual: $($file.Length)]")
+            }
+        }
+        $entryIndex++
+    }
+
+    foreach ($relativePath in $diskPaths) {
+        if (-not $manifestPaths.Contains($relativePath)) {
+            [void]$coverageViolations.Add("Module file is missing from manifest: $relativePath")
         }
     }
 
-    Write-Debug "Integrity check: $checkedCount files verified, $($violations.Count) violations."
+    Write-Debug "Integrity check: $checkedCount files verified, $($violations.Count) integrity violations, $($coverageViolations.Count) coverage violations."
 
     if ($violations.Count -gt 0) {
         $violationText = $violations -join "`n"
@@ -333,6 +399,15 @@ function Test-ModuleIntegrity {
             Write-LogMessage "Module integrity check failed:`n$violationText" -Level Error
         }
         throw "Module integrity check failed. Application cannot start.`n$violationText"
+    }
+
+    if ($coverageViolations.Count -gt 0) {
+        $violationText = $coverageViolations -join "`n"
+        $requireIntegrity = [Environment]::GetEnvironmentVariable('WINGETAPP_REQUIRE_INTEGRITY')
+        if ($requireIntegrity -in @('1', 'true', 'True', 'yes', 'Yes')) {
+            throw "Module integrity coverage check failed. Application cannot start.`n$violationText"
+        }
+        Write-Warning "Module integrity coverage is incomplete:`n$violationText"
     }
 
     return $true
@@ -348,7 +423,7 @@ $null = Test-ModuleIntegrity -ModuleRoot $moduleRoot -HashManifestPath $hashMani
 
 foreach ($moduleFile in $requiredModules) {
     $modulePath = Join-Path $moduleRoot $moduleFile
-    if (-not (Test-Path $modulePath)) {
+    if (-not (Test-Path -LiteralPath $modulePath -PathType Leaf)) {
         throw "Required module file missing: $modulePath"
     }
     . $modulePath

@@ -70,6 +70,22 @@ Describe 'Dependency parsing and batching with real winget shapes' {
         }
     }
 
+    Context 'New-DependencyGraph fail-closed limits' {
+        It 'enforces MaxNodes for transitive dependencies' {
+            Mock Get-PackageDependencies { [PSCustomObject]@{ Success = $true; Dependencies = @('B.App', 'C.App') } }
+            $app = [ApplicationInfo]::new('A', 'A.App')
+
+            { New-DependencyGraph -Applications @($app) -MaxNodes 1 } | Should -Throw
+        }
+
+        It 'does not treat a failed dependency lookup as a leaf' {
+            Mock Get-PackageDependencies { [PSCustomObject]@{ Success = $false; Dependencies = @() } }
+            $app = [ApplicationInfo]::new('A', 'A.App')
+
+            { New-DependencyGraph -Applications @($app) } | Should -Throw
+        }
+    }
+
     Context 'Get-ParallelBatches' {
         It 'orders a selected chain correctly when the middle of the chain hangs off an UNSELECTED dependency' {
             # X -> Y -> Z. Only X and Y are selected; Z is a transitive dependency that is not installed by us.

@@ -36,6 +36,8 @@ function Get-DefaultDeploymentPolicy {
         SignatureThumbprint            = $trustedThumbprint
         LeastPrivilegeMode             = 'Deny'
         AllowRepairFallback            = $false
+        AllowPackageImport             = $true
+        AllowConfigurationOperations   = $true
         EnforceAllowlistedPackages     = $true
         AllowlistedPackagePatterns     = @()
         PolicyLoadError                = ''
@@ -403,13 +405,80 @@ function Import-DeploymentPolicy {
         return
     }
 
+    $policySnapshotPath = $null
     try {
-        # SECURITY FIX: Load content FIRST, then verify signature on loaded bytes
-        $content = Get-Content -LiteralPath $PolicyPath -Raw -Encoding UTF8 -ErrorAction Stop
+        if ($defaultPolicy.RequireSignedPolicyFile -and
+            -not [System.IO.Path]::GetExtension($PolicyPath).Equals('.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $sourceExtension = [System.IO.Path]::GetExtension($PolicyPath)
+            if ([string]::IsNullOrEmpty($sourceExtension)) { $sourceExtension = '(none)' }
+            throw "Signed deployment policies require a .ps1 container containing JSON; '$sourceExtension' input is not supported for Authenticode signing."
+        }
+
+        # Read one bounded byte snapshot. The metadata check is only an early rejection; the stream
+        # read remains authoritative if the path grows or is replaced after that check.
+        $maxPolicySize = 10MB
+        $policyFile = Get-Item -LiteralPath $PolicyPath -ErrorAction Stop
+        if ($policyFile -isnot [System.IO.FileInfo]) {
+            throw "Policy path is not a file: $PolicyPath"
+        }
+        if ($policyFile.Length -gt $maxPolicySize) {
+            throw "Policy file is too large (max 10MB)"
+        }
+
+        $readBuffer = [byte[]]::new($maxPolicySize + 1)
+        $totalRead = 0
+        $policyStream = [System.IO.FileStream]::new(
+            $PolicyPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read,
+            ([System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete))
+        try {
+            while ($totalRead -lt $readBuffer.Length) {
+                $read = $policyStream.Read($readBuffer, $totalRead, $readBuffer.Length - $totalRead)
+                if ($read -eq 0) { break }
+                $totalRead += $read
+            }
+        }
+        finally {
+            $policyStream.Dispose()
+        }
+        if ($totalRead -gt $maxPolicySize) {
+            throw "Policy file is too large (max 10MB)"
+        }
+        $policyBytes = [byte[]]::new($totalRead)
+        [Array]::Copy($readBuffer, $policyBytes, $totalRead)
+        $content = [System.Text.UTF8Encoding]::new($false, $true).GetString($policyBytes).TrimStart([char]0xFEFF)
+
+        # Authenticode appends a commented signature block to a signed .ps1. Verify the complete
+        # captured file above, but parse only the JSON prefix from those same captured bytes. The
+        # policy container is never dot-sourced or executed.
+        if ([System.IO.Path]::GetExtension($PolicyPath).Equals('.ps1', [System.StringComparison]::OrdinalIgnoreCase)) {
+            $signatureMarker = '# SIG # Begin signature block'
+            $signatureStart = $content.LastIndexOf($signatureMarker, [System.StringComparison]::Ordinal)
+            if ($signatureStart -ge 0) {
+                $lineStart = $content.LastIndexOf("`n", $signatureStart, [System.StringComparison]::Ordinal) + 1
+                $signatureEnd = $content.IndexOf('# SIG # End signature block', $signatureStart, [System.StringComparison]::Ordinal)
+                if ($lineStart -ne $signatureStart -or $signatureEnd -lt 0) {
+                    throw 'Deployment policy has an invalid Authenticode signature block.'
+                }
+                $content = $content.Substring(0, $signatureStart)
+            }
+        }
 
         if ($defaultPolicy.RequireSignedPolicyFile) {
-            # Verify signature on original file directly to avoid race conditions
-            $signature = Get-AuthenticodeSignature -LiteralPath $PolicyPath
+            # Verify a random .ps1 snapshot containing the exact bytes that were read. Windows
+            # PowerShell 5.1 cannot Authenticode-sign a .json container.
+            $policySnapshotPath = [System.IO.Path]::Combine(
+                [System.IO.Path]::GetTempPath(), 'wgam-policy-' + [guid]::NewGuid().ToString('N') + '.ps1')
+            $snapshotStream = [System.IO.FileStream]::new(
+                $policySnapshotPath, [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try {
+                $snapshotStream.Write($policyBytes, 0, $policyBytes.Length)
+            }
+            finally {
+                $snapshotStream.Dispose()
+            }
+
+            $signature = Get-AuthenticodeSignature -LiteralPath $policySnapshotPath
             if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
                 throw "Deployment policy signature is '$($signature.Status)'. A valid signature is required."
             }
@@ -422,16 +491,11 @@ function Import-DeploymentPolicy {
             }
         }
 
-        # SECURITY FIX: Add size and depth limits before parsing
-        if ($content.Length -gt 10MB) {
-            throw "Policy file is too large (max 10MB)"
-        }
-
-        # Prevent deeply nested JSON payloads; file size is capped before parsing.
+        # Prevent deeply nested JSON payloads; the byte-size cap above is enforced before parsing.
         $maxJsonDepth = 10
 
         # ConvertFrom-Json -Depth is PowerShell 6+ only; on Windows PowerShell 5.1 it throws a
-        # parameter-binding error (file-size cap above still bounds JSON-bomb risk).
+        # parameter-binding error (the byte-size cap still bounds JSON-bomb risk there).
         $policyData = if ($PSVersionTable.PSVersion.Major -ge 6) {
             $content | ConvertFrom-Json -Depth $maxJsonDepth
         } else {
@@ -454,6 +518,11 @@ function Import-DeploymentPolicy {
     }
     catch {
         Set-DeploymentPolicyLoadFailure -Reason $_.Exception.Message
+    }
+    finally {
+        if ($policySnapshotPath -and (Test-Path -LiteralPath $policySnapshotPath)) {
+            Remove-Item -LiteralPath $policySnapshotPath -Force -ErrorAction SilentlyContinue
+        }
     }
 }
 
@@ -567,9 +636,40 @@ function Test-DeploymentPreflight {
             }
         }
 
-        # Pinned version check
-        if ($OperationType -eq "Install" -and $policy.RequirePinnedVersionForInstall) {
-            if ([string]::IsNullOrWhiteSpace($app.DesiredVersion)) {
+        # PinRegistry is authoritative whenever a pin exists, independently of the policy switch.
+        # Compare identities explicitly so case-sensitive dictionary adapters cannot hide a real pin,
+        # then reject every non-blank requested/carried version that differs from that pin.
+        if ($OperationType -eq "Install") {
+            $pinFound = $false
+            $pinnedVersion = $null
+            if ($Script:State -and $Script:State.PinRegistry) {
+                foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
+                    if ([string]$pinKey -eq [string]$app.PackageId) {
+                        $pinFound = $true
+                        $pinnedVersion = [string]$Script:State.PinRegistry[$pinKey]
+                        break
+                    }
+                }
+            }
+
+            $normalizedPin = if ($null -ne $pinnedVersion) { $pinnedVersion.Trim() } else { '' }
+            $pinViolation = $pinFound -and [string]::IsNullOrWhiteSpace($normalizedPin)
+            if ($pinFound -and -not $pinViolation) {
+                foreach ($versionPropertyName in @('DesiredVersion', 'PinnedVersion', 'Version')) {
+                    $versionProperty = $app.PSObject.Properties[$versionPropertyName]
+                    if (-not $versionProperty -or [string]::IsNullOrWhiteSpace([string]$versionProperty.Value)) { continue }
+                    $requestedVersion = ([string]$versionProperty.Value).Trim()
+                    if (-not $requestedVersion.Equals($normalizedPin, [System.StringComparison]::Ordinal)) {
+                        $pinViolation = $true
+                        break
+                    }
+                }
+            }
+            elseif (-not $pinFound -and $policy.RequirePinnedVersionForInstall) {
+                $pinViolation = $true
+            }
+
+            if ($pinViolation) {
                 [void]$pinnedVersionViolations.Add($app.PackageId)
             }
         }
@@ -602,7 +702,7 @@ function Test-DeploymentPreflight {
     }
 
     if ($pinnedVersionViolations.Count -gt 0) {
-        [void]$errors.Add("Pinned version violations: $($pinnedVersionViolations.Count) package(s) are missing required pinned install versions.")
+        [void]$errors.Add("Pinned version violations: $($pinnedVersionViolations.Count) package(s) are missing a required pin or request a version that conflicts with PinRegistry.")
     }
 
     if ($warnings.Count -gt 0) {
@@ -624,6 +724,45 @@ function Test-DeploymentPreflight {
         BlocklistViolations     = @($blocklistViolations)
         PinnedVersionViolations = @($pinnedVersionViolations)
         PrivilegeImpact         = if ($requiresElevation -and -not $isElevated) { "ElevationRequired" } else { "UserScope" }
+    }
+}
+
+function Test-DeploymentOperationPreflight {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][ValidateSet('Import', 'Configure', 'ConfigureHistory')][string]$OperationType
+    )
+
+    $policy = Get-DeploymentPolicy
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $isElevated = Test-IsElevatedSession
+
+    if ($policy.PSObject.Properties['PolicyLoadError'] -and -not [string]::IsNullOrWhiteSpace([string]$policy.PolicyLoadError)) {
+        $errors.Add("Deployment policy could not be loaded ($($policy.PolicyLoadError)); refusing to proceed without it.")
+    }
+
+    if ($OperationType -eq 'Import') {
+        $allowed = if ($policy.PSObject.Properties['AllowPackageImport']) { [bool]$policy.AllowPackageImport } else { $true }
+        if (-not $allowed) { $errors.Add('Package import is disabled by deployment policy.') }
+    }
+    else {
+        $allowed = if ($policy.PSObject.Properties['AllowConfigurationOperations']) { [bool]$policy.AllowConfigurationOperations } else { $true }
+        if (-not $allowed) { $errors.Add('Configuration operations are disabled by deployment policy.') }
+    }
+
+    if ($policy.RequireElevationForInstall -and -not $isElevated) {
+        $errors.Add('Operation requires administrator privileges but session is not elevated.')
+    }
+
+    return [PSCustomObject]@{
+        OperationType     = $OperationType
+        ApplicationCount  = 0
+        RequiresElevation = [bool]$policy.RequireElevationForInstall
+        IsElevated        = $isElevated
+        Passed            = ($errors.Count -eq 0)
+        Errors            = $errors.ToArray()
+        Warnings          = @()
+        PrivilegeImpact   = if ($policy.RequireElevationForInstall -and -not $isElevated) { 'ElevationRequired' } else { 'UserScope' }
     }
 }
 

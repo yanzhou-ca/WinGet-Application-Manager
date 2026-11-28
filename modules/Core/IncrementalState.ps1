@@ -268,12 +268,11 @@ class IncrementalStateManager {
     # Cleanup old state files
     [void]Cleanup([int]$maxAgeDays) {
         $cutoffTime = [datetime]::UtcNow.AddDays(-$maxAgeDays)
-        $baseDir = Split-Path $this.BaseSnapshotPath -Parent
-
-        if (Test-Path $baseDir) {
-            Get-ChildItem -Path $baseDir -Filter "*.json" -File | ForEach-Object {
-                if ($_.LastWriteTimeUtc -lt $cutoffTime) {
-                    Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue
+        foreach ($ownedPath in @($this.BaseSnapshotPath, $this.ChangeLogPath)) {
+            if (Test-Path -LiteralPath $ownedPath -PathType Leaf) {
+                $item = Get-Item -LiteralPath $ownedPath -Force
+                if ($item.LastWriteTimeUtc -lt $cutoffTime) {
+                    Remove-Item -LiteralPath $ownedPath -Force -ErrorAction Stop
                 }
             }
         }
@@ -323,10 +322,23 @@ function Save-StateIncrementally {
     param(
         [ApplicationState]$State = (Get-ApplicationState),
         [switch]$CreateBaseSnapshot,
-        [switch]$AutoStart
+        [switch]$AutoStart,
+        [switch]$PassThru
     )
 
-    $manager = Get-IncrementalStateManager -State $State
+    if ($Script:IncrementalStateManager) {
+        $Script:IncrementalStateManager.StopAutoSave()
+        if ([object]::ReferenceEquals($Script:IncrementalStateManager.State, $State)) {
+            $manager = $Script:IncrementalStateManager
+        }
+        else {
+            $manager = Get-IncrementalStateManager -State $State
+        }
+    }
+    else {
+        $manager = Get-IncrementalStateManager -State $State
+    }
+    $Script:IncrementalStateManager = $manager
 
     if ($CreateBaseSnapshot) {
         $manager.CreateBaseSnapshot()
@@ -338,6 +350,7 @@ function Save-StateIncrementally {
     if ($AutoStart) {
         $manager.StartAutoSave()
     }
+    if ($PassThru) { return $manager }
 }
 
 <#

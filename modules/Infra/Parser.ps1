@@ -239,8 +239,7 @@ function Invoke-WinGetQuery {
                 Write-Debug "JSON output not supported by WinGet command '$jsonCapabilityKey'; switching that command to table-only mode."
             }
             else {
-                $Script:WinGetJsonOutputSupportByCommand[$jsonCapabilityKey] = $false
-                Write-LogMessage "JSON probe failed for '$jsonCapabilityKey' (exit $($jsonResult.ExitCode)); marking unsupported to avoid repeated probes." -Level Warning
+                Write-LogMessage "JSON probe failed for '$jsonCapabilityKey' (exit $($jsonResult.ExitCode)); using table output for this query." -Level Warning
             }
         }
     }

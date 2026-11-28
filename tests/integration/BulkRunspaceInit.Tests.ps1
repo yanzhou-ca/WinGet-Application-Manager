@@ -23,8 +23,12 @@ Describe 'Initialize-BulkOperationRunspace defines module commands (A-C2)' {
             $ps = [powershell]::Create()
             $ps.Runspace = $info.Runspace
             $defined = $ps.AddScript('[bool](Get-Command Invoke-ApplicationOperation -ErrorAction SilentlyContinue)').Invoke()
+            $helperDefined = $ps.AddScript('[bool](Get-Command Invoke-BulkApplicationItem -ErrorAction SilentlyContinue)').Invoke()
+            $repairDefined = $ps.AddScript('[bool](Get-Command Invoke-ApplicationRepair -ErrorAction SilentlyContinue)').Invoke()
             $ps.Dispose()
             $defined[0] | Should -Be $true
+            $helperDefined[0] | Should -Be $true
+            $repairDefined[0] | Should -Be $true
         }
         finally {
             if ($info) {

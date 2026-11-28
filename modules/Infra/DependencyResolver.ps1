@@ -9,11 +9,10 @@
             - Package Dependencies:
                 Microsoft.UI.Xaml.2.8 [>= 8.2306.22001.0]
 
-    Only the "Package Dependencies" section holds winget packages (Windows Features, Windows
-    Libraries and External Dependencies are not installable through winget), the "[>= ...]"
-    constraint is not part of the id, and the block ends at the next key that is indented no
-    deeper than the "Dependencies:" heading. The older flat/inline forms are still understood.
-    Anything that is not shaped like a package id is dropped.
+    Only recognized, localized dependency sections are parsed. Each nested line must be a complete
+    package id with an optional bracketed version constraint; arbitrary prose, comma lists, Windows
+    Features, Windows Libraries and other unrelated sections never become dependencies. The legacy
+    inline "Dependencies: Foo.Bar, Baz.Qux" form is accepted only under a dependency heading.
 #>
 function ConvertFrom-WinGetDependencyOutput {
     [CmdletBinding()]
@@ -24,56 +23,92 @@ function ConvertFrom-WinGetDependencyOutput {
         return $dependencies.ToArray()
     }
 
+    # Keep the source ASCII-compatible for Windows PowerShell 5.1, which otherwise misreads UTF-8
+    # files without a BOM. Non-ASCII headings are assembled from their Unicode code points.
+    $dependencyHeadings = @(
+        'Dependencies', 'Package Dependencies'
+        ('Abh' + [char]0xE4 + 'ngigkeiten'), ('Paketabh' + [char]0xE4 + 'ngigkeiten')
+        ('D' + [char]0xE9 + 'pendances'), ('D' + [char]0xE9 + 'pendances du package'), ('D' + [char]0xE9 + 'pendances du paquet')
+        (-join (0x4F9B, 0x5B58, 0x95A2, 0x4FC2 | ForEach-Object { [char]$_ }))
+        (-join (0x4F9B, 0x5B58, 0x6027 | ForEach-Object { [char]$_ }))
+        (-join (0x30D1, 0x30C3, 0x30B1, 0x30FC, 0x30B8, 0x4F9B, 0x5B58, 0x95A2, 0x4FC2 | ForEach-Object { [char]$_ }))
+        (-join (0xC885, 0xC18D, 0xC131 | ForEach-Object { [char]$_ }))
+        (-join (0xC758, 0xC874, 0xC131 | ForEach-Object { [char]$_ }))
+        (-join (0xD328, 0xD0A4, 0xC9C0, 0x20, 0xC885, 0xC18D, 0xC131 | ForEach-Object { [char]$_ }))
+        (-join (0x4F9D, 0x8D56, 0x9879 | ForEach-Object { [char]$_ }))
+        (-join (0x4F9D, 0x8D56, 0x5173, 0x7CFB | ForEach-Object { [char]$_ }))
+        (-join (0x5305, 0x4F9D, 0x8D56, 0x9879 | ForEach-Object { [char]$_ }))
+        (-join (0x5305, 0x4F9D, 0x8D56, 0x5173, 0x7CFB | ForEach-Object { [char]$_ }))
+        (-join (0x76F8, 0x4F9D, 0x6027 | ForEach-Object { [char]$_ }))
+        (-join (0x5957, 0x4EF6, 0x76F8, 0x4F9D, 0x6027 | ForEach-Object { [char]$_ }))
+    )
+
     function Add-DependencyValue {
-        param([string]$Value)
+        param([string]$Value, [switch]$InlineList)
 
         $cleanValue = $Value.Trim() -replace '^[\-\*]\s*', ''
         if ([string]::IsNullOrWhiteSpace($cleanValue) -or $cleanValue -match '^(?i:none|no dependencies)$') {
             return
         }
 
-        foreach ($part in $cleanValue -split '[,;]') {
-            # "Foo.Bar [>= 1.2.3]" -> "Foo.Bar"
-            $dependency = ($part -replace '\s*\[.*$', '').Trim()
-            if ((Test-WinGetPackageIdFormat -PackageId $dependency) -and -not $dependencies.Contains($dependency)) {
+        $values = if ($InlineList) { @($cleanValue -split '[,;]') } else { @($cleanValue) }
+        $parsedValues = [System.Collections.Generic.List[string]]::new()
+        foreach ($part in $values) {
+            $candidate = $part.Trim()
+            if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+            if ($candidate -notmatch '^(?<id>[A-Za-z0-9][A-Za-z0-9._+-]+)(?:\s*\[[^\]\r\n]+\])?\s*$') {
+                # Never salvage a package-shaped fragment from arbitrary prose or a mixed list.
+                if ($InlineList) { return }
+                continue
+            }
+            $parsedValues.Add($Matches['id'])
+        }
+
+        foreach ($dependency in $parsedValues) {
+            $duplicate = $false
+            foreach ($existing in $dependencies) {
+                if ($existing.Equals($dependency, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $duplicate = $true
+                    break
+                }
+            }
+            if (-not $duplicate) {
                 $dependencies.Add($dependency)
             }
         }
     }
 
-    $inDependencyBlock = $false
-    $blockIndent = 0
-    $section = $null      # $null until a "- Xxx:" sub-heading is seen (legacy flat lists have none)
+    $activeDependencyIndent = $null
     foreach ($line in ($Output -split "`r?`n")) {
         $trimmed = $line.Trim()
+        if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
         $indent = $line.Length - $line.TrimStart().Length
+        $headingText = $trimmed -replace '^[\-\*]\s*', ''
 
-        if (-not $inDependencyBlock) {
-            if ($trimmed -match '^Dependencies:\s*(.*)$') {
-                $inDependencyBlock = $true
-                $blockIndent = $indent
-                $section = $null
-                Add-DependencyValue -Value $matches[1]
+        if ($headingText -match '^(?<name>[^:\uFF1A]+?)\s*[:\uFF1A]\s*(?<value>.*)$') {
+            $sectionName = $Matches['name'].Trim()
+            if ($dependencyHeadings -contains $sectionName) {
+                $activeDependencyIndent = $indent
+                $inlineValue = $Matches['value']
+                if (-not [string]::IsNullOrWhiteSpace($inlineValue)) {
+                    Add-DependencyValue -Value $inlineValue -InlineList
+                }
+            }
+            else {
+                # Any sibling or nested non-dependency heading ends package parsing. This also
+                # excludes localized Windows Features/Libraries sections without guessing prose.
+                $activeDependencyIndent = $null
             }
             continue
         }
 
-        if ([string]::IsNullOrWhiteSpace($trimmed)) {
+        if ($dependencyHeadings -contains $headingText) {
+            $activeDependencyIndent = $indent
             continue
         }
-
-        # A sibling (or shallower) key such as "Installer Url:" ends the block.
-        if ($indent -le $blockIndent) {
-            break
-        }
-
-        $headingText = $trimmed -replace '^[\-\*]\s*', ''
-        if ($headingText -match '^(?<name>[A-Za-z][A-Za-z ]{0,40}):\s*$') {
-            $section = $Matches['name']
-            continue
-        }
-
-        if ($null -ne $section -and $section -notmatch '^(?i:Package Dependencies)$') {
+        if ($null -eq $activeDependencyIndent) { continue }
+        if ($indent -le $activeDependencyIndent) {
+            $activeDependencyIndent = $null
             continue
         }
 
@@ -160,25 +195,74 @@ function New-DependencyGraph {
         [int]$MaxNodes = 1000
     )
 
-    # Performance: use strongly typed collections
-    $nodes = [System.Collections.Generic.Dictionary[string, object]]::new()
-    $visited = [System.Collections.Generic.HashSet[string]]::new()
-    $dependencyCache = [System.Collections.Generic.Dictionary[string, string[]]]::new()
+    # WinGet package identity is case-insensitive. Use that comparer for every identity-keyed
+    # collection; otherwise "B.App" and "b.app" become duplicate nodes and bypass MaxNodes.
+    $nodes = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $dependencyCache = [System.Collections.Generic.Dictionary[string, string[]]]::new([System.StringComparer]::Ordinal)
+    $selectedApplications = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $selectedOrder = [System.Collections.Generic.List[string]]::new()
 
-    # Iterative instead of recursive traversal to avoid stack overflow
-    $stack = [System.Collections.Generic.Stack[hashtable]]::new()
+    function Add-GraphIdentity {
+        param([System.Collections.Generic.List[string]]$Values, [string]$Identity)
+        foreach ($existing in $Values) {
+            if ($existing.Equals($Identity, [System.StringComparison]::OrdinalIgnoreCase)) { return }
+        }
+        [void]$Values.Add($Identity)
+    }
 
+    # Resolve selected versions before traversal. A dependency can encounter a selected package
+    # before its root stack entry, and duplicate selections must not silently choose a version.
     foreach ($app in $Applications) {
-        if ($nodes.Count -ge $MaxNodes) {
-            Write-Warning "Dependency graph reached maximum node limit of $MaxNodes"
-            break
+        $packageId = ([string]$app.PackageId).Trim()
+        $selectedVersion = ''
+        $registryPinFound = $false
+        if ($Script:State -and $Script:State.PinRegistry) {
+            foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
+                if ([string]$pinKey -eq $packageId) {
+                    $registryPinFound = $true
+                    $selectedVersion = [string]$Script:State.PinRegistry[$pinKey]
+                    break
+                }
+            }
+        }
+        if (-not $registryPinFound) {
+            if ($app.PSObject.Properties['PinnedVersion'] -and -not [string]::IsNullOrWhiteSpace([string]$app.PinnedVersion)) {
+                $selectedVersion = ([string]$app.PinnedVersion).Trim()
+            }
+            elseif (-not [string]::IsNullOrWhiteSpace([string]$app.DesiredVersion)) {
+                $selectedVersion = ([string]$app.DesiredVersion).Trim()
+            }
         }
 
+        if ($selectedApplications.ContainsKey($packageId)) {
+            $existing = $selectedApplications[$packageId]
+            if (-not [string]::IsNullOrWhiteSpace($existing.Version) -and
+                -not [string]::IsNullOrWhiteSpace($selectedVersion) -and
+                -not $existing.Version.Equals($selectedVersion, [System.StringComparison]::Ordinal)) {
+                throw [System.InvalidOperationException]::new(
+                    "Conflicting selected versions for package '$packageId': '$($existing.Version)' and '$selectedVersion'.")
+            }
+            if ([string]::IsNullOrWhiteSpace($existing.Version) -and -not [string]::IsNullOrWhiteSpace($selectedVersion)) {
+                $existing.Version = $selectedVersion
+            }
+            continue
+        }
+
+        $selectedApplications[$packageId] = @{ PackageId = $packageId; Version = $selectedVersion }
+        $selectedOrder.Add($packageId)
+    }
+
+    # Iterative instead of recursive traversal to avoid stack overflow. Push in input order so the
+    # last selected root is processed first, matching the existing traversal behavior.
+    $stack = [System.Collections.Generic.Stack[hashtable]]::new()
+    foreach ($packageId in $selectedOrder) {
+        $selection = $selectedApplications[$packageId]
         $stack.Push(@{
-            PkgId = $app.PackageId
-            Version = if ($app.DesiredVersion) { $app.DesiredVersion } else { "" }
+            PkgId = $selection.PackageId
+            Version = $selection.Version
             Depth = 0
-            Path = @($app.PackageId)
+            Path = @($selection.PackageId)
         })
     }
 
@@ -192,6 +276,12 @@ function New-DependencyGraph {
             $path = @($pkgId)
         }
 
+        if ($selectedApplications.ContainsKey($pkgId)) {
+            $selection = $selectedApplications[$pkgId]
+            $pkgId = $selection.PackageId
+            $version = $selection.Version
+        }
+
         if ($depth -ge $MaxDepth) {
             Write-Warning "Maximum dependency depth reached for package: $pkgId"
             continue
@@ -202,9 +292,12 @@ function New-DependencyGraph {
 
         # Add to the node graph
         if (-not $nodes.ContainsKey($pkgId)) {
+            if ($nodes.Count -ge $MaxNodes) {
+                throw [System.InvalidOperationException]::new("Dependency graph reached maximum node limit of $MaxNodes.")
+            }
             $nodes[$pkgId] = [PSCustomObject]@{
                 PackageId    = $pkgId
-                Version     = $version
+                Version      = $version
                 Dependencies = [System.Collections.Generic.List[string]]::new()
                 Dependents  = [System.Collections.Generic.List[string]]::new()
                 InstallOrder = -1
@@ -212,12 +305,15 @@ function New-DependencyGraph {
             }
         }
 
-        # Use the cache to fetch dependencies
-        $cacheKey = "$pkgId|$version"
+        # Cache by normalized identity plus the exact selected version.
+        $cacheKey = $pkgId.ToLowerInvariant() + '|' + $version
         if (-not $dependencyCache.ContainsKey($cacheKey)) {
             $depResult = Get-PackageDependencies -PackageId $pkgId -Version $version
+            if (-not $depResult.Success) {
+                throw "Unable to resolve dependencies for '$pkgId'; refusing to build an incomplete install order."
+            }
             $dependencies = @()
-            if ($depResult.Success -and $depResult.Dependencies.Count -gt 0) {
+            if ($depResult.Dependencies.Count -gt 0) {
                 $dependencies = @($depResult.Dependencies)
             }
             $dependencyCache[$cacheKey] = $dependencies
@@ -228,7 +324,13 @@ function New-DependencyGraph {
         foreach ($depId in $dependencies) {
             $normalizedDep = $depId.Trim()
             if ([string]::IsNullOrWhiteSpace($normalizedDep)) { continue }
-            if ($normalizedDep -eq $pkgId) { continue }
+            $dependencyVersion = ''
+            if ($selectedApplications.ContainsKey($normalizedDep)) {
+                $dependencySelection = $selectedApplications[$normalizedDep]
+                $normalizedDep = $dependencySelection.PackageId
+                $dependencyVersion = $dependencySelection.Version
+            }
+            if ($normalizedDep.Equals($pkgId, [System.StringComparison]::OrdinalIgnoreCase)) { continue }
 
             # Check for circular dependencies
             if ($path -contains $normalizedDep) {
@@ -237,9 +339,12 @@ function New-DependencyGraph {
             }
 
             if (-not $nodes.ContainsKey($normalizedDep)) {
+                if ($nodes.Count -ge $MaxNodes) {
+                    throw [System.InvalidOperationException]::new("Dependency graph reached maximum node limit of $MaxNodes.")
+                }
                 $nodes[$normalizedDep] = [PSCustomObject]@{
                     PackageId    = $normalizedDep
-                    Version     = ""
+                    Version      = $dependencyVersion
                     Dependencies = [System.Collections.Generic.List[string]]::new()
                     Dependents  = [System.Collections.Generic.List[string]]::new()
                     InstallOrder = -1
@@ -247,19 +352,15 @@ function New-DependencyGraph {
                 }
             }
 
-            # Record the dependency relationship
-            if (-not $nodes[$pkgId].Dependencies.Contains($normalizedDep)) {
-                $nodes[$pkgId].Dependencies.Add($normalizedDep)
-            }
-            if (-not $nodes[$normalizedDep].Dependents.Contains($pkgId)) {
-                $nodes[$normalizedDep].Dependents.Add($pkgId)
-            }
+            # Record one dependency relationship regardless of the spelling returned by winget.
+            Add-GraphIdentity -Values $nodes[$pkgId].Dependencies -Identity $normalizedDep
+            Add-GraphIdentity -Values $nodes[$normalizedDep].Dependents -Identity $pkgId
 
             # Push dependencies for processing (stack-based, not recursive)
             if (-not $visited.Contains($normalizedDep)) {
                 $stack.Push(@{
                     PkgId = $normalizedDep
-                    Version = ""
+                    Version = $dependencyVersion
                     Depth = $depth + 1
                     Path = @($path + $normalizedDep)
                 })

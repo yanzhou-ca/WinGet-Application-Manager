@@ -42,6 +42,7 @@ function Invoke-SearchCommand {
             return
         }
         $searchMutexAcquired = $true
+        $Script:SearchGeneration++
 
         # Atomically check and update search state
         if ($Script:State.LastSearchTerm -ne $searchTerm) {
@@ -123,13 +124,28 @@ function Invoke-SearchCommand {
             Job = $job
             Mutex = $searchMutex
             MutexAcquired = $searchMutexAcquired
+            SearchTerm = $searchTerm
+            Generation = $Script:SearchGeneration
         }
 
         $searchTimer.Add_Tick({
             $searchState = $this.Tag
+            $searchTerm = $searchState.SearchTerm
             $bgJob = $searchState.Job
             if ($bgJob.State -eq 'Completed' -or $bgJob.State -eq 'Failed') {
                 $this.Stop()
+                if ($searchState.Generation -ne $Script:SearchGeneration) {
+                    Unregister-UiBackgroundJob -Job $bgJob
+                    Remove-Job -Job $bgJob -Force -ErrorAction SilentlyContinue
+                    if ($searchState.MutexAcquired -and $searchState.Mutex) {
+                        try { $searchState.Mutex.ReleaseMutex() | Out-Null } catch { Write-Debug "Search mutex release failed: $($_.Exception.Message)" }
+                        $searchState.Mutex.Dispose()
+                    }
+                    Hide-Progress
+                    if ($Script:State.GUI.SearchBtn) { $Script:State.GUI.SearchBtn.IsEnabled = $true }
+                    if ($Script:State.GUI.SearchBox) { $Script:State.GUI.SearchBox.IsEnabled = $true }
+                    return
+                }
 
                 try {
                     if ($bgJob.State -eq 'Completed') {

@@ -226,6 +226,7 @@ function Start-ApplicationDatabaseBackgroundRefresh {
         [switch]$ResetUIOnComplete
     )
 
+    $refreshJob = $null
     try {
         if ($Script:State.RefreshInProgress) {
             if (-not $SuppressAlreadyInProgressMessage) {
@@ -367,11 +368,7 @@ function Start-ApplicationDatabaseBackgroundRefresh {
             if ($elapsedSeconds -gt $refreshContext.WatchdogSeconds -and $bgJob.State -notin @('Completed', 'Failed')) {
                 $this.Stop()
                 try { Stop-Job -Job $bgJob -ErrorAction SilentlyContinue } catch {}
-                $Script:State.RefreshInProgress = $false
-                if ($Script:State.GUI.RefreshBtn) {
-                    $Script:State.GUI.RefreshBtn.IsEnabled = $true
-                    $Script:State.GUI.RefreshBtn.Content = (Get-LocalizedText -Key "RefreshButton" -Fallback "Refresh")
-                }
+                Complete-RefreshBackgroundJob -Job $bgJob -ShowProgressIndicator:$refreshContext.ShowProgressIndicator
                 Write-LogMessage "Refresh timed out after $([int]$elapsedSeconds)s (job state: $($bgJob.State)). Refresh flag reset." -Level Warning
                 return
             }
@@ -470,16 +467,11 @@ function Start-ApplicationDatabaseBackgroundRefresh {
                     )
                 }
                 finally {
-                    Unregister-UiBackgroundJob -Job $bgJob
-                    Remove-Job -Job $bgJob -Force -ErrorAction SilentlyContinue
-                    $Script:State.RefreshInProgress = $false
-                    if ($Script:State.GUI.RefreshBtn) {
-                        $Script:State.GUI.RefreshBtn.IsEnabled = $true
-                        $Script:State.GUI.RefreshBtn.Content = (Get-LocalizedText -Key "RefreshButton" -Fallback "Refresh")
-                    }
+                    Complete-RefreshBackgroundJob -Job $bgJob -ShowProgressIndicator:$refreshContext.ShowProgressIndicator
 
                     # Reset UI state if requested (clear search box, filter, selections)
                     if ($refreshContext.ResetUIOnComplete) {
+                        $Script:SearchGeneration++
                         $Script:State.CurrentFilter = "All Applications"
                         $Script:State.GUI.FilterCombo.SelectedItem = $Script:State.GUI.FilterCombo.Items | Where-Object { $_.Content -eq "All Applications" } | Select-Object -First 1
                         if ($Script:State.GUI.SearchBox) {
@@ -497,16 +489,12 @@ function Start-ApplicationDatabaseBackgroundRefresh {
                     catch {
                         Write-LogMessage "Error updating UI elements: $($_.Exception.Message)" -Level Error
                     }
-                    finally {
-                        if ($refreshContext.ShowProgressIndicator) {
-                            Hide-Progress
-                        }
-                    }
                 }
             }
             }
             catch {
                 $this.Stop()
+                if ($bgJob) { Complete-RefreshBackgroundJob -Job $bgJob -ShowProgressIndicator:$refreshContext.ShowProgressIndicator }
                 Write-Debug "Refresh timer tick error: $($_.Exception.Message)"
             }
         })
@@ -515,6 +503,7 @@ function Start-ApplicationDatabaseBackgroundRefresh {
         return $true
     }
     catch {
+        if ($refreshJob) { Complete-RefreshBackgroundJob -Job $refreshJob -ShowProgressIndicator:$ShowProgressIndicator }
         $Script:State.RefreshInProgress = $false
         if ($Script:State.GUI.RefreshBtn) {
             $Script:State.GUI.RefreshBtn.IsEnabled = $true
@@ -542,6 +531,23 @@ function Register-UiBackgroundJob {
         $Script:State.ActiveJobs[$Job.Id] = $Job
     }
     return $Job
+}
+
+function Complete-RefreshBackgroundJob {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][System.Management.Automation.Job]$Job,
+        [switch]$ShowProgressIndicator
+    )
+
+    Unregister-UiBackgroundJob -Job $Job
+    Remove-Job -Job $Job -Force -ErrorAction SilentlyContinue
+    $Script:State.RefreshInProgress = $false
+    if ($Script:State.GUI.RefreshBtn) {
+        $Script:State.GUI.RefreshBtn.IsEnabled = $true
+        $Script:State.GUI.RefreshBtn.Content = (Get-LocalizedText -Key "RefreshButton" -Fallback "Refresh")
+    }
+    if ($ShowProgressIndicator) { Hide-Progress }
 }
 
 function Unregister-UiBackgroundJob {

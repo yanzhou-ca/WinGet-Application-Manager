@@ -48,6 +48,32 @@ catch { 'BLOCKED' }
         Invoke-EntryWithManifest -ManifestPath $empty -Require '1' | Should -Be 'BLOCKED'
     }
 
+    It 'refuses to start when the manifest covers only PART of the module tree and enforcement is enabled' {
+        $manifest = Get-Content -LiteralPath $script:realManifest -Raw | ConvertFrom-Json
+        $partial = [PSCustomObject]@{
+            ModuleRoot = 'modules'
+            Files      = @($manifest.Files | Select-Object -First 1)
+        }
+        $partialPath = Join-Path $script:tmp 'partial.json'
+        $partial | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $partialPath -Encoding UTF8
+        Invoke-EntryWithManifest -ManifestPath $partialPath -Require '1' | Should -Be 'BLOCKED'
+    }
+
+    It 'refuses to start when a manifest entry is MALFORMED and enforcement is enabled' {
+        $malformedPath = Join-Path $script:tmp 'malformed-entry.json'
+        [PSCustomObject]@{ Files = @([PSCustomObject]@{}) } |
+            ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $malformedPath -Encoding UTF8
+        Invoke-EntryWithManifest -ManifestPath $malformedPath -Require '1' | Should -Be 'BLOCKED'
+    }
+
+    It 'refuses to start when a listed module hash does not match and enforcement is enabled' {
+        $manifest = Get-Content -LiteralPath $script:realManifest -Raw | ConvertFrom-Json
+        $manifest.Files[0].Hash = ('0' * 64)
+        $tamperedPath = Join-Path $script:tmp 'tampered-hash.json'
+        $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tamperedPath -Encoding UTF8
+        Invoke-EntryWithManifest -ManifestPath $tamperedPath -Require '1' | Should -Be 'BLOCKED'
+    }
+
     It 'refuses to start when the manifest is MISSING and enforcement is enabled' {
         $missing = Join-Path $script:tmp 'does-not-exist.json'
         Invoke-EntryWithManifest -ManifestPath $missing -Require '1' | Should -Be 'BLOCKED'

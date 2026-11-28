@@ -24,6 +24,20 @@ Describe 'winget queries that find nothing, and query failures' {
             $q.ExitCode | Should -Be -1978335212
         }
 
+        It 'does not cache a transient JSON probe failure as unsupported' {
+            $Script:WinGetJsonOutputSupportByCommand['list'] = $null
+            Mock Invoke-WinGetCommand {
+                param($Arguments)
+                if ($Arguments -contains '--output') { @{ Success = $false; ExitCode = -1; Output = ''; ErrorMessage = 'network unavailable' } }
+                else { @{ Success = $true; ExitCode = 0; Output = "Name Id Version`n----------------`nGit Git.Git 1.0"; ErrorMessage = '' } }
+            }
+
+            $query = Invoke-WinGetQuery -BaseArgs @('list') -CommandName 'list'
+
+            $query.Success | Should -BeTrue
+            ($Script:WinGetJsonOutputSupportByCommand['list'] -ne $false) | Should -BeTrue
+        }
+
         It 'does not flag a genuine failure as "no results"' {
             Mock Invoke-WinGetCommand { @{ Success = $false; ExitCode = -1978335163; Output = ''; ErrorMessage = 'Failed to open the source.' } }
             $q = Invoke-WinGetQuery -BaseArgs @('search', '--query', 'git') -CommandName 'search'
@@ -35,13 +49,17 @@ Describe 'winget queries that find nothing, and query failures' {
     Context 'callers' {
         It 'Search-WinGetApplications treats zero results as information, not an error' {
             Mock Invoke-WinGetCommand { @{ Success = $false; ExitCode = -1978335212; Output = 'x'; ErrorMessage = 'localized no-match text' } }
-            @(Search-WinGetApplications -SearchTerm 'zzzz').Count | Should -Be 0
+            $result = Search-WinGetApplications -SearchTerm 'zzzz'
+            $null -eq $result | Should -BeFalse
+            $result -is [System.Array] | Should -BeTrue
+            @($result).Count | Should -Be 0
             Should -Invoke Write-LogMessage -ParameterFilter { $Level -eq 'Error' } -Times 0 -Exactly
         }
 
         It 'Search-WinGetApplications still reports a real failure as an error' {
             Mock Invoke-WinGetCommand { @{ Success = $false; ExitCode = -1978335163; Output = ''; ErrorMessage = 'Failed to open the source.' } }
-            @(Search-WinGetApplications -SearchTerm 'git').Count | Should -Be 0
+            $result = Search-WinGetApplications -SearchTerm 'git'
+            $null -eq $result | Should -BeTrue
             Should -Invoke Write-LogMessage -ParameterFilter { $Level -eq 'Error' } -Times 1 -Exactly
         }
 

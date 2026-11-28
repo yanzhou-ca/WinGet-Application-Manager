@@ -152,14 +152,15 @@ function Show-EnhancedApplicationDetails {
         # Shared holder for the detail-load and download jobs + poll timers so Add_Closed can stop
         # them (assignments in the inner handlers otherwise leave these outer locals $null, and the
         # orphaned ticks crash the app when they touch disposed controls after close: A-C3/A-I3).
-        $detailsWindow.Tag = [PSCustomObject]@{ DetailJob = $null; DetailTimer = $null; DownloadJob = $null; DownloadTimer = $null }
+        $detailsWindow.Tag = [PSCustomObject]@{ DetailJob = $null; DetailTimer = $null; DownloadJob = $null; DownloadTimer = $null; CopyTimer = $null }
         $detailsWindow.Add_Closed({
             $state = $detailsWindow.Tag
-            foreach ($t in @($state.DetailTimer, $state.DownloadTimer)) {
+            foreach ($t in @($state.DetailTimer, $state.DownloadTimer, $state.CopyTimer)) {
                 if ($t) { try { $t.Stop() } catch { Write-Debug "Details timer stop failed: $($_.Exception.Message)" } }
             }
             $state.DetailTimer = $null
             $state.DownloadTimer = $null
+            $state.CopyTimer = $null
             foreach ($j in @($state.DetailJob, $state.DownloadJob)) {
                 if ($j) {
                     if ($j.State -eq 'Running') { Stop-Job -Job $j -ErrorAction SilentlyContinue }
@@ -421,6 +422,7 @@ function Show-EnhancedApplicationDetails {
                 $copyBtn.IsEnabled = $true
                 $reEnableTimer.Stop()
             })
+            $detailsWindow.Tag.CopyTimer = $reEnableTimer
             $reEnableTimer.Start()
         })
         $okButton.Add_Click({ $detailsWindow.Close() })

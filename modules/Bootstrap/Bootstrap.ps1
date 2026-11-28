@@ -84,21 +84,34 @@ try {
         Export-OperationalKpiSnapshot
     }
 
-    # Stop the debounced state-save DispatcherTimer so a queued tick cannot fire after
-    # shutdown. State has already been persisted by Save-ApplicationState -Force above.
-    if ($Script:StateSaveTimer -is [System.Windows.Threading.DispatcherTimer]) {
+    if (Get-Command -Name Close-Observability -ErrorAction SilentlyContinue) {
+        Close-Observability
+    }
+
+    # DispatcherTimer is WPF-only. Console hosts must not resolve that type during cleanup.
+    $dispatcherTimerType = $null
+    if ($UIMode -eq 'GUI') {
+        try { $dispatcherTimerType = [System.Windows.Threading.DispatcherTimer] }
+        catch { Write-Debug "DispatcherTimer is unavailable; skipping WPF timer cleanup." }
+    }
+    if ($dispatcherTimerType -and $Script:StateSaveTimer -is $dispatcherTimerType) {
         $Script:StateSaveTimer.Stop()
         $Script:StateSaveTimer = $null
     }
-
-    # Same reason the refresh poll timer is only a session-scoped construct: once the window
-    # closes its dispatcher stops, so a tick can no longer run the finally block that clears
-    # RefreshInProgress. Close the session with the flag down rather than leaking it into the
-    # next Start-ApplicationManager call on this singleton.
-    $Script:State.RefreshInProgress = $false
 }
 catch {
     Write-Debug "Finalize runtime failed: $($_.Exception.Message)"
+}
+finally {
+    # The manager and refresh flag are host-independent and must be released even when an
+    # earlier cleanup step (or StopAutoSave itself) fails.
+    try {
+        if ($Script:IncrementalStateManager) { $Script:IncrementalStateManager.StopAutoSave() }
+    }
+    catch { Write-Debug "Incremental state manager cleanup failed: $($_.Exception.Message)" }
+    finally { $Script:IncrementalStateManager = $null }
+    try { $Script:State.RefreshInProgress = $false }
+    catch { Write-Debug "Unable to reset RefreshInProgress during finalization: $($_.Exception.Message)" }
 }
 
 }

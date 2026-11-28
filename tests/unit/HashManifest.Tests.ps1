@@ -29,4 +29,16 @@ Describe 'scripts/Generate-HashManifest.ps1' {
             $entry.Size | Should -Be (Get-Item -LiteralPath $path).Length
         }
     }
+
+    It 'fails without writing a manifest when hashing any module fails' {
+        $failedOut = Join-Path ([System.IO.Path]::GetTempPath()) ('wgam-manifest-failed-' + [guid]::NewGuid().ToString('N') + '.json')
+        Mock Get-FileHash { Write-Error 'Simulated hash failure' }
+        try {
+            { & $script:generator -ModuleRoot (Join-Path $script:repoRoot 'modules') -OutputPath $failedOut } | Should -Throw
+            Test-Path -LiteralPath $failedOut | Should -BeFalse
+        }
+        finally {
+            Remove-Item -LiteralPath $failedOut -Force -ErrorAction SilentlyContinue
+        }
+    }
 }

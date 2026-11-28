@@ -1,7 +1,7 @@
 Describe 'Deployment policy engine' {
     BeforeAll {
         . "$PSScriptRoot/../TestHelpers.ps1"
-        foreach ($m in @('Core/Types.ps1','Core/State.ps1','Observability/Observability.ps1','Core/Utilities.ps1','App/Security.ps1')) {
+        foreach ($m in @('Core/Types.ps1','Core/State.ps1','Observability/Observability.ps1','Core/Utilities.ps1','App/Security.ps1','Infra/WinGet.ps1','App/Services.ps1')) {
             . (Join-Path (Get-AppModuleRoot) $m)
         }
         $env:WINGETAPP_TELEMETRY_OPTOUT = '1'
@@ -61,6 +61,66 @@ Describe 'Deployment policy engine' {
             $result = Test-DeploymentPreflight -Applications @((New-App 'Any.App')) -OperationType Install
             $result.Passed | Should -BeFalse
             ($result.Errors -join ' ') | Should -Match 'policy.*(could not|failed to) be loaded'
+        }
+    }
+
+    Context 'Deployment execution enforcement' {
+        It 'includes the approved source in install and uninstall arguments' {
+            $app = New-App 'Corp.App' 'corp'
+            $installArgs = @(Get-ApplicationOperationArguments -Application $app -OperationType Install)
+            $uninstallArgs = @(Get-ApplicationOperationArguments -Application $app -OperationType Uninstall)
+            $sourceIndex = [array]::IndexOf($installArgs, '--source')
+            $sourceIndex | Should -BeGreaterOrEqual 0
+            $installArgs[$sourceIndex + 1] | Should -Be 'corp'
+            [array]::IndexOf($uninstallArgs, '--source') | Should -BeGreaterOrEqual 0
+        }
+
+        It 'uses winget explicitly when an application source is missing or unknown' {
+            $app = [ApplicationInfo]::new('Git', 'Git.Git')
+            $args = @(Get-ApplicationOperationArguments -Application $app -OperationType Install)
+            $sourceIndex = [array]::IndexOf($args, '--source')
+            $sourceIndex | Should -BeGreaterOrEqual 0
+            $args[$sourceIndex + 1] | Should -Be 'winget'
+        }
+
+        It 'blocks an import package from an unauthorized source before invoking WinGet' {
+            $policy = Get-DefaultDeploymentPolicy
+            $policy.AllowedSources = @('corp')
+            $policy.RequireElevationForInstall = $false
+            $Script:State.DeploymentPolicy = $policy
+            $importPath = Join-Path $script:tmp 'unauthorized-import.json'
+            [PSCustomObject]@{
+                Packages = @([PSCustomObject]@{ PackageId = 'Evil.App'; Source = 'evil'; Version = '1.0' })
+            } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $importPath -Encoding UTF8
+            Mock Invoke-WinGetCommand { [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ''; ErrorMessage = '' } }
+
+            $result = Import-WinGetPackages -FilePath $importPath
+
+            $result.Success | Should -BeFalse
+            $result.ErrorMessage | Should -Match 'source policy|unauthorized source'
+            Should -Invoke Invoke-WinGetCommand -Times 0 -Exactly
+        }
+
+        It 'refuses configuration apply when the deployment policy failed to load' {
+            $policy = Get-DefaultDeploymentPolicy
+            $policy.PolicyLoadError = 'broken policy'
+            $Script:State.DeploymentPolicy = $policy
+            $configPath = Join-Path $script:tmp 'config.yml'
+            Set-Content -LiteralPath $configPath -Value '# fixture' -Encoding UTF8
+            Mock Invoke-WinGetCommand { [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ''; ErrorMessage = '' } }
+
+            (Invoke-WinGetConfiguration -FilePath $configPath) | Should -BeFalse
+            Should -Invoke Invoke-WinGetCommand -Times 0 -Exactly
+        }
+
+        It 'refuses configuration history when the operation is disabled by policy' {
+            $policy = Get-DefaultDeploymentPolicy
+            $policy.AllowConfigurationOperations = $false
+            $Script:State.DeploymentPolicy = $policy
+            Mock Invoke-WinGetCommand { [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ''; ErrorMessage = '' } }
+
+            (Invoke-WinGetConfigurationHistory -HistoryIdentifier 'abc') | Should -BeFalse
+            Should -Invoke Invoke-WinGetCommand -Times 0 -Exactly
         }
     }
 

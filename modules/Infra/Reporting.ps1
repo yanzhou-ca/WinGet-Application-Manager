@@ -149,8 +149,16 @@ function ConvertTo-ReportCsv {
     if (-not $section) { return '' }
     $columns = @($section.Columns)
     if (@($section.Rows).Count -eq 0) { return ('"' + ($columns -join '","') + '"') }
-    $projected = @($section.Rows) | Select-Object -Property $columns
-    ($projected | ConvertTo-Csv -NoTypeInformation) -join "`r`n"
+    $projected = foreach ($row in @($section.Rows)) {
+        $safe = [ordered]@{}
+        foreach ($column in $columns) {
+            $value = $row.$column
+            if ($value -is [string] -and $value -match '^\s*[=+\-@]') { $value = "'" + $value }
+            $safe[$column] = $value
+        }
+        [PSCustomObject]$safe
+    }
+    (@($projected) | ConvertTo-Csv -NoTypeInformation) -join "`r`n"
 }
 
 <#
@@ -188,21 +196,30 @@ function ConvertTo-ReportHtml {
 .SYNOPSIS
     Renders a ReportModel (summary list + section tables) as GitHub-flavored Markdown.
 #>
+function ConvertTo-MarkdownSafeText {
+    [CmdletBinding()]
+    param([AllowNull()]$Value)
+
+    $text = ([string]$Value) -replace '[\r\n]+', ' '
+    $text = $text.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;')
+    return ($text -replace '([\\`*_{}\[\]()#+\-.!|])', '\$1')
+}
+
 function ConvertTo-ReportMarkdown {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Model)
-    $escCell = { param($v) (([string]$v) -replace '\|','\|') -replace '[\r\n]+',' ' }
+    $esc = { param($v) ConvertTo-MarkdownSafeText -Value $v }
     $lines = [System.Collections.Generic.List[string]]::new()
-    $lines.Add("# $($Model.Title)"); $lines.Add(''); $lines.Add("_Generated: $($Model.GeneratedAtUtc)_"); $lines.Add('')
+    $lines.Add("# $(& $esc $Model.Title)"); $lines.Add(''); $lines.Add("_Generated: $(& $esc $Model.GeneratedAtUtc)_"); $lines.Add('')
     $lines.Add('## Summary'); $lines.Add('')
-    foreach ($key in $Model.Summary.Keys) { $lines.Add("- **$key**: $(& $escCell $Model.Summary[$key])") }
+    foreach ($key in $Model.Summary.Keys) { $lines.Add("- **$(& $esc $key)**: $(& $esc $Model.Summary[$key])") }
     foreach ($section in @($Model.Sections)) {
-        $lines.Add(''); $lines.Add("## $($section.Name)"); $lines.Add('')
-        $cols = @($section.Columns)
+        $lines.Add(''); $lines.Add("## $(& $esc $section.Name)"); $lines.Add('')
+        $cols = @($section.Columns | ForEach-Object { & $esc $_ })
         $lines.Add('| ' + ($cols -join ' | ') + ' |')
         $lines.Add('| ' + (($cols | ForEach-Object { '---' }) -join ' | ') + ' |')
         foreach ($row in @($section.Rows)) {
-            $cells = foreach ($col in $cols) { & $escCell $row.$col }
+            $cells = foreach ($col in @($section.Columns)) { & $esc $row.$col }
             $lines.Add('| ' + ($cells -join ' | ') + ' |')
         }
     }
@@ -297,6 +314,41 @@ function ConvertTo-ReportModel {
     Spdx/CycloneDx render the raw inventory and are only valid for -Kind Inventory.
     Returns the written path on success, or $null (with a logged error) on failure.
 #>
+function Write-ReportAtomicFile {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Content
+    )
+
+    $tempPath = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    $stream = $null
+    $writer = $null
+    try {
+        $stream = [System.IO.FileStream]::new($tempPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $writer = [System.IO.StreamWriter]::new($stream, (New-Object System.Text.UTF8Encoding($false)))
+        $writer.Write($Content)
+        $writer.Flush()
+        $stream.Flush($true)
+        $writer.Dispose()
+        $writer = $null
+        $stream.Dispose()
+        $stream = $null
+        if (Test-Path -LiteralPath $Path) {
+            $null = [System.IO.File]::Replace($tempPath, $Path, $null)
+        }
+        else {
+            [System.IO.File]::Move($tempPath, $Path)
+        }
+        $tempPath = $null
+    }
+    finally {
+        if ($writer) { $writer.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if ($tempPath -and (Test-Path -LiteralPath $tempPath)) { Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Export-Report {
     [CmdletBinding()]
     [OutputType([System.String])]
@@ -318,8 +370,17 @@ function Export-Report {
         else {
             throw "Security module not loaded: Test-SafePathPolicy is unavailable. Cannot validate output path safely."
         }
+        $expectedExtension = switch ($Format) {
+            'Csv' { '.csv' }
+            'Html' { '.html' }
+            'Markdown' { '.md' }
+            default { '.json' }
+        }
+        if ([System.IO.Path]::GetExtension($resolvedPath) -ine $expectedExtension) {
+            throw "Report format '$Format' requires extension '$expectedExtension'."
+        }
         $parent = Split-Path -Path $resolvedPath -Parent
-        if ($parent -and -not (Test-Path $parent)) { $null = New-Item -Path $parent -ItemType Directory -Force }
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) { $null = New-Item -Path $parent -ItemType Directory -Force }
 
         switch ($Format) {
             'Json'      { $content = $Data | ConvertTo-Json -Depth 10 }
@@ -331,7 +392,7 @@ function Export-Report {
             }
         }
 
-        Write-Utf8NoBomFile -Path $resolvedPath -Content ([string]$content)
+        Write-ReportAtomicFile -Path $resolvedPath -Content ([string]$content)
         Write-LogMessage "Wrote $Kind report ($Format) to: $resolvedPath" -Level Success
         return $resolvedPath
     }

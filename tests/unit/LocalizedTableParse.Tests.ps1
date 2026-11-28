@@ -42,6 +42,24 @@ Describe 'ConvertFrom-WinGetTable handles localized headers with ASCII-only sour
         $rows[0].Version | Should -Be '2.43.0'
     }
 
+    It 'uses display columns when a wide header precedes later columns' {
+        $name = [string][char]0x540D + [char]0x79F0
+        $version = [string][char]0x7248 + [char]0x672C
+        $appName = [string][char]0x5E94 + [char]0x7528
+        $table = @(
+            "$name Id $version",
+            '------------',
+            "$appName App 1.0"
+        ) -join "`n"
+
+        $rows = @(ConvertFrom-WinGetTable -RawText $table)
+
+        $rows.Count | Should -Be 1
+        $rows[0].Name | Should -Be $appName
+        $rows[0].Id | Should -Be 'App'
+        $rows[0].Version | Should -Be '1.0'
+    }
+
     It 'maps a Japanese Source header to the Source property' {
         $srcJa = U(0xE3, 0x82, 0xBD, 0xE3, 0x83, 0xBC, 0xE3, 0x82, 0xB9)
         $table = @(

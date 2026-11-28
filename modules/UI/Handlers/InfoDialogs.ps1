@@ -6,6 +6,37 @@
     collection plus optional summary fields (OperationType/SuccessCount/FailureCount); it is handed
     straight to Export-Report -Kind Apply when the user exports. All UI work is marshalled to the UI thread.
 #>
+function New-OperationSummaryExportButton {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Report)
+
+    $exportBtn = New-Object System.Windows.Controls.Button -Property @{ Content = "Export..."; Padding = "$([AppConfiguration]::Spacing.M),$([AppConfiguration]::Spacing.S)"; Margin = "0,0,$([AppConfiguration]::Spacing.SM),0" }
+    $exportBtn.Tag = [PSCustomObject]@{ Report = $Report }
+    $exportBtn.Add_Click({
+        $report = $this.Tag.Report
+        $dlg = New-Object Microsoft.Win32.SaveFileDialog -Property @{
+            Filter = "HTML (*.html)|*.html|CSV (*.csv)|*.csv|Markdown (*.md)|*.md|JSON (*.json)|*.json"
+            DefaultExt = ".html"; FileName = "operation-report.html"
+        }
+        if ($dlg.ShowDialog()) {
+            $fmt = switch ([System.IO.Path]::GetExtension($dlg.FileName).ToLowerInvariant()) {
+                '.csv' { 'Csv' }
+                '.md' { 'Markdown' }
+                '.json' { 'Json' }
+                default { 'Html' }
+            }
+            $written = Export-Report -Data $report -Kind Apply -Format $fmt -Path $dlg.FileName
+            if ($written) {
+                [System.Windows.MessageBox]::Show("Report saved to:`n$written", "Export", "OK", "Information")
+            }
+            else {
+                [System.Windows.MessageBox]::Show("Export failed. See log for details.", "Export", "OK", "Warning")
+            }
+        }
+    })
+    return $exportBtn
+}
+
 function Show-OperationSummaryDialog {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Report)
@@ -51,29 +82,8 @@ function Show-OperationSummaryDialog {
             $grid.Children.Add($list) | Out-Null
 
             $buttons = New-Object System.Windows.Controls.StackPanel -Property @{ Orientation = "Horizontal"; HorizontalAlignment = "Right"; Margin = "0,$([AppConfiguration]::Spacing.SM),0,0" }
-            $exportBtn = New-Object System.Windows.Controls.Button -Property @{ Content = "Export..."; Padding = "$([AppConfiguration]::Spacing.M),$([AppConfiguration]::Spacing.S)"; Margin = "0,0,$([AppConfiguration]::Spacing.SM),0" }
+            $exportBtn = New-OperationSummaryExportButton -Report $Report
             $closeBtn = New-Object System.Windows.Controls.Button -Property @{ Content = "Close"; IsCancel = $true; IsDefault = $true; Padding = "$([AppConfiguration]::Spacing.M),$([AppConfiguration]::Spacing.S)" }
-            $exportBtn.Add_Click({
-                $dlg = New-Object Microsoft.Win32.SaveFileDialog -Property @{
-                    Filter = "HTML (*.html)|*.html|CSV (*.csv)|*.csv|Markdown (*.md)|*.md|JSON (*.json)|*.json"
-                    DefaultExt = ".html"; FileName = "operation-report.html"
-                }
-                if ($dlg.ShowDialog()) {
-                    $fmt = switch ([System.IO.Path]::GetExtension($dlg.FileName).ToLowerInvariant()) {
-                        '.csv' { 'Csv' }
-                        '.md' { 'Markdown' }
-                        '.json' { 'Json' }
-                        default { 'Html' }
-                    }
-                    $written = Export-Report -Data $Report -Kind Apply -Format $fmt -Path $dlg.FileName
-                    if ($written) {
-                        [System.Windows.MessageBox]::Show("Report saved to:`n$written", "Export", "OK", "Information")
-                    }
-                    else {
-                        [System.Windows.MessageBox]::Show("Export failed. See log for details.", "Export", "OK", "Warning")
-                    }
-                }
-            })
             $closeBtn.Add_Click({ $summaryWin.Close() })
             $buttons.Children.Add($exportBtn) | Out-Null
             $buttons.Children.Add($closeBtn) | Out-Null

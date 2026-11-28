@@ -13,7 +13,7 @@
 
 function Get-AppModuleRoot {
     # TestHelpers.ps1 lives in tests/, so its defining $PSScriptRoot is always the tests dir.
-    return (Resolve-Path (Join-Path $PSScriptRoot '..\modules')).Path
+    return (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\modules')).Path
 }
 
 function New-FakeWingetExe {
