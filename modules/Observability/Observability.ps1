@@ -342,7 +342,7 @@ function Protect-ObservabilityText {
 function ConvertTo-ObservabilitySafeData {
     [CmdletBinding()]
     [OutputType([System.Collections.Hashtable], [System.Object[]])]
-    param([AllowNull()]$Value)
+    param([AllowNull()]$Value, [int]$Depth = 0)
 
     if ($null -eq $Value) {
         return $null
@@ -350,6 +350,18 @@ function ConvertTo-ObservabilitySafeData {
     if ($Value -is [string]) {
         return Protect-ObservabilityText -Text $Value
     }
+    # Value types (numbers, bools, dates, enums) are data, not containers. Checked before the
+    # PSCustomObject test because a PSObject-wrapped value also matches [PSCustomObject] and would
+    # otherwise be flattened into an object of its properties.
+    if ($Value -is [System.ValueType]) {
+        return $Value
+    }
+    # Generic objects are walked through their properties; bound the walk so a cyclic or very deep
+    # graph (an exception, a .NET type) cannot recurse without end.
+    if ($Depth -ge 8) {
+        return Protect-ObservabilityText -Text ([string]$Value)
+    }
+    $nextDepth = $Depth + 1
     $isSensitiveKey = {
         param($Key)
         return [string]$Key -match '(?i)(password|passwd|pwd|token|secret|x[-_]?api[-_]?key|api[-_]?key|access_token|authorization|cookie|credential)'
@@ -359,7 +371,7 @@ function ConvertTo-ObservabilitySafeData {
         $copy = @{}
         foreach ($key in $Value.Keys) {
             if (& $isSensitiveKey $key) { $copy[$key] = '<redacted>' }
-            else { $copy[$key] = ConvertTo-ObservabilitySafeData -Value $Value[$key] }
+            else { $copy[$key] = ConvertTo-ObservabilitySafeData -Value $Value[$key] -Depth $nextDepth }
         }
         return $copy
     }
@@ -367,13 +379,13 @@ function ConvertTo-ObservabilitySafeData {
         $copy = [PSCustomObject]@{}
         foreach ($property in $Value.PSObject.Properties) {
             $safeValue = if (& $isSensitiveKey $property.Name) { '<redacted>' }
-                         else { ConvertTo-ObservabilitySafeData -Value $property.Value }
+                         else { ConvertTo-ObservabilitySafeData -Value $property.Value -Depth $nextDepth }
             $copy | Add-Member -MemberType NoteProperty -Name $property.Name -Value $safeValue
         }
         return $copy
     }
     if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {
-        return @($Value | ForEach-Object { ConvertTo-ObservabilitySafeData -Value $_ })
+        return @($Value | ForEach-Object { ConvertTo-ObservabilitySafeData -Value $_ -Depth $nextDepth })
     }
     if ($Value -isnot [string] -and $Value -isnot [System.ValueType]) {
         $copy = [PSCustomObject]@{}
@@ -381,7 +393,7 @@ function ConvertTo-ObservabilitySafeData {
             $safeValue = $null
             try {
                 $safeValue = if (& $isSensitiveKey $property.Name) { '<redacted>' }
-                             else { ConvertTo-ObservabilitySafeData -Value $property.Value }
+                             else { ConvertTo-ObservabilitySafeData -Value $property.Value -Depth $nextDepth }
             }
             catch { $safeValue = '<redacted>' }
             $copy | Add-Member -MemberType NoteProperty -Name $property.Name -Value $safeValue

@@ -45,14 +45,17 @@ function Start-ToolsMutation {
         [Parameter(Mandatory)][string]$SuccessMessage,
         [Parameter(Mandatory)][string]$FailureMessage,
         [scriptblock]$OnSuccess,
-        [switch]$ShowResult
+        # Success dialog, on by default: it is the only feedback for an operation that runs in a
+        # background job. Callers whose OnSuccess shows its own dialog pass -ShowResult:$false.
+        # Failures are always shown.
+        [bool]$ShowResult = $true
     )
 
     if ($TriggerButton) { $TriggerButton.IsEnabled = $false }
     try {
         $moduleRoot = Get-BackgroundModuleRootAbsolute
         $job = Start-Job -ScriptBlock {
-            param($ModuleRoot, $CommandName, $CommandParameters)
+            param($ModuleRoot, $CommandName, $CommandParameters, $PinRegistry)
             try {
                 foreach ($module in @(
                     'Core/Types.ps1','Core/State.ps1','Observability/Observability.ps1','Core/Utilities.ps1',
@@ -60,6 +63,9 @@ function Start-ToolsMutation {
                 )) {
                     . (Join-Path $ModuleRoot $module)
                 }
+                # The job is a fresh process: re-load the deployment policy and pins so policy
+                # checks (configure, repair) run against the same rules as the main window.
+                Initialize-BackgroundJobDeploymentContext -PinRegistry $PinRegistry
                 $raw = & $CommandName @CommandParameters
                 if ($raw -is [bool]) {
                     return [pscustomobject]@{ Success = $raw; ErrorMessage = ''; Output = '' }
@@ -72,7 +78,7 @@ function Start-ToolsMutation {
             catch {
                 return [pscustomobject]@{ Success = $false; ErrorMessage = $_.Exception.Message }
             }
-        } -ArgumentList $moduleRoot, $Command, $Parameters
+        } -ArgumentList $moduleRoot, $Command, $Parameters, (Get-PinRegistrySnapshot)
         Register-UiBackgroundJob -Job $job -Name "Tools.$Command" | Out-Null
 
         $timer = New-Object System.Windows.Threading.DispatcherTimer
@@ -99,8 +105,11 @@ function Start-ToolsMutation {
                 if ($result -and $result.Success -and $callbackSucceeded) {
                     if ($context.ShowResult) { [System.Windows.MessageBox]::Show($context.SuccessMessage, "WinGet Tools", "OK", "Information") | Out-Null }
                 }
-                elseif ($context.ShowResult) {
+                else {
                     $message = if ($result -and $result.ErrorMessage) { $result.ErrorMessage } else { $context.FailureMessage }
+                    # A failure is always surfaced (log panel + dialog): the job's own log is not
+                    # visible, and ShowResult only suppresses the generic success dialog.
+                    Write-LogMessage "$($context.FailureMessage) $message" -Level Error
                     [System.Windows.MessageBox]::Show($message, "WinGet Tools", "OK", "Error") | Out-Null
                 }
             }

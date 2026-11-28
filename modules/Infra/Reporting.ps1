@@ -335,7 +335,11 @@ function Write-ReportAtomicFile {
         $stream.Dispose()
         $stream = $null
         if (Test-Path -LiteralPath $Path) {
-            $null = [System.IO.File]::Replace($tempPath, $Path, $null)
+            # A direct [IO.File]::Replace($a, $b, $null) call binds $null as "" (no-backup must be a
+            # real null) and throws "path is not of a legal form" / "path is empty" on every overwrite.
+            # Invoking through reflection passes a true null on Windows PowerShell and PowerShell 7.
+            $replace = [System.IO.File].GetMethod('Replace', [System.Type[]]@([string], [string], [string]))
+            $null = $replace.Invoke($null, [object[]]@($tempPath, $Path, $null))
         }
         else {
             [System.IO.File]::Move($tempPath, $Path)

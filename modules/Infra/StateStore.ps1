@@ -461,8 +461,10 @@ function Test-StateApplicationSnapshot {
     }
 
     foreach ($field in @('Name','Category','Priority','CurrentVersion','AvailableVersion','DesiredVersion','Publisher','Source')) {
+        # Optional text fields: JSON null means absent.
+        $value = Get-StateDomainValue -Domain $Snapshot -Key $field
         if ((Test-StateDomainContainsKey -Domain $Snapshot -Key $field) -and
-            (Get-StateDomainValue -Domain $Snapshot -Key $field) -isnot [string]) {
+            $null -ne $value -and $value -isnot [string]) {
             throw "Application snapshot $field must be a string."
         }
     }
@@ -484,7 +486,7 @@ function Test-StateDocumentSnapshot {
     foreach ($field in @('FilePath','DisplayName')) {
         if (Test-StateDomainContainsKey -Domain $Document -Key $field) {
             $value = Get-StateDomainValue -Domain $Document -Key $field
-            if ($value -isnot [string]) {
+            if ($null -ne $value -and $value -isnot [string]) {
                 throw "State OpenDocuments $field must be a string."
             }
             if (-not [string]::IsNullOrWhiteSpace($value)) { $hasStableIdentity = $true }
@@ -585,17 +587,19 @@ function Test-ApplicationStateShape {
                 (Get-StateDomainValue -Domain $entry -Key 'Success') -isnot [bool]) {
                 throw 'State DeploymentHistory Success must be a boolean.'
             }
+            # Optional fields: JSON null (e.g. a result without error text) means absent.
             foreach ($field in @('Name','ErrorMessage')) {
+                $value = Get-StateDomainValue -Domain $entry -Key $field
                 if ((Test-StateDomainContainsKey -Domain $entry -Key $field) -and
-                    (Get-StateDomainValue -Domain $entry -Key $field) -isnot [string]) {
+                    $null -ne $value -and $value -isnot [string]) {
                     throw "State DeploymentHistory $field must be a string."
                 }
             }
             foreach ($field in @('ExitCode','DurationMs')) {
+                $value = Get-StateDomainValue -Domain $entry -Key $field
                 if ((Test-StateDomainContainsKey -Domain $entry -Key $field) -and
-                    (Get-StateDomainValue -Domain $entry -Key $field) -isnot [int] -and
-                    (Get-StateDomainValue -Domain $entry -Key $field) -isnot [long] -and
-                    (Get-StateDomainValue -Domain $entry -Key $field) -isnot [double]) {
+                    $null -ne $value -and $value -isnot [int] -and
+                    $value -isnot [long] -and $value -isnot [double]) {
                     throw "State DeploymentHistory $field must be numeric."
                 }
             }
@@ -671,6 +675,20 @@ function Merge-StatePinRegistry {
     return $merged
 }
 
+function ConvertTo-StateHistoryTimestamp {
+    # PowerShell 7's ConvertFrom-Json turns ISO-8601 strings into [datetime] while in-memory entries
+    # keep the 'o' string, so the same entry arrives as both. Normalize before comparing or sorting.
+    param($Value)
+
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $parsed = [datetime]::MinValue
+    if ([datetime]::TryParse([string]$Value, [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)) {
+        return $parsed.ToUniversalTime()
+    }
+    return [datetime]::MinValue
+}
+
 function Merge-StateDeploymentHistory {
     param($Existing, $Local)
 
@@ -678,10 +696,12 @@ function Merge-StateDeploymentHistory {
     $merged = [System.Collections.Generic.List[object]]::new()
     foreach ($entry in @(@($Existing) + @($Local))) {
         if (-not $entry) { continue }
-        $key = "{0}|{1}|{2}|{3}" -f $entry.TimestampUtc, $entry.PackageId, $entry.Operation, $entry.Success
+        $timestamp = ConvertTo-StateHistoryTimestamp -Value $entry.TimestampUtc
+        $timestampKey = if ($timestamp -eq [datetime]::MinValue) { [string]$entry.TimestampUtc } else { $timestamp.Ticks }
+        $key = "{0}|{1}|{2}|{3}" -f $timestampKey, $entry.PackageId, $entry.Operation, $entry.Success
         if ($seen.Add($key)) { $merged.Add($entry) }
     }
-    return @($merged | Sort-Object TimestampUtc | Select-Object -Last 500)
+    return @($merged | Sort-Object -Property @{ Expression = { ConvertTo-StateHistoryTimestamp -Value $_.TimestampUtc } } | Select-Object -Last 500)
 }
 
 function Get-StateDocumentKey {
@@ -1337,15 +1357,29 @@ function Add-DeploymentHistory {
         [Parameter(Mandatory)][object]$Result
     )
 
+    # Normalize to the shape Test-ApplicationStateShape accepts on the next load; a raw result can
+    # carry nulls or non-string values that would otherwise make the whole state file unreadable.
+    $exitCode = 0
+    if ($null -ne $Result.ExitCode -and -not [int]::TryParse([string]$Result.ExitCode, [ref]$exitCode)) { $exitCode = -1 }
+    $durationMs = [long]0
+    if ($null -ne $Result.DurationMs) { [void][long]::TryParse([string]$Result.DurationMs, [ref]$durationMs) }
+    $operation = [string]$Result.Operation
+    if ([string]::IsNullOrWhiteSpace($operation)) { $operation = 'Unknown' }
+    $packageId = [string]$Result.PackageId
+    if ([string]::IsNullOrWhiteSpace($packageId)) {
+        Write-Debug 'Deployment history entry skipped: result has no PackageId.'
+        return
+    }
+
     $entry = [PSCustomObject]@{
         TimestampUtc = [datetime]::UtcNow.ToString('o')
-        PackageId    = $Result.PackageId
-        Name        = $Result.Name
-        Operation   = $Result.Operation
-        Success     = [bool]$Result.Success
-        ExitCode    = $Result.ExitCode
-        DurationMs  = $Result.DurationMs
-        ErrorMessage = $Result.ErrorMessage
+        PackageId    = $packageId
+        Name         = [string]$Result.Name
+        Operation    = $operation
+        Success      = [bool]$Result.Success
+        ExitCode     = $exitCode
+        DurationMs   = $durationMs
+        ErrorMessage = [string]$Result.ErrorMessage
     }
 
     [void]$Script:State.DeploymentHistory.Add($entry)

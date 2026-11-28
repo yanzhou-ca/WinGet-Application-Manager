@@ -93,15 +93,18 @@ function Start-ApplicationImport {
         Show-Progress -Message "Importing $packageCount package(s)..."
         $moduleRoot = Get-BackgroundModuleRootAbsolute
         $job = Start-Job -ScriptBlock {
-            param($ModuleRoot, $ImportPath)
+            param($ModuleRoot, $ImportPath, $PinRegistry)
             foreach ($module in @(
                 'Core/Types.ps1','Core/State.ps1','Observability/Observability.ps1','Core/Utilities.ps1',
                 'Infra/Parser.ps1','Infra/WinGet.ps1','App/Security.ps1','App/Services.ps1'
             )) {
                 . (Join-Path $ModuleRoot $module)
             }
+            # Fresh process: without this the import preflight would run against the built-in
+            # default policy and an empty pin registry instead of the configured ones.
+            Initialize-BackgroundJobDeploymentContext -PinRegistry $PinRegistry
             return Import-WinGetPackages -FilePath $ImportPath
-        } -ArgumentList $moduleRoot, $FilePath
+        } -ArgumentList $moduleRoot, $FilePath, (Get-PinRegistrySnapshot)
         Register-UiBackgroundJob -Job $job -Name 'ApplicationImport' | Out-Null
 
         $timer = New-Object System.Windows.Threading.DispatcherTimer

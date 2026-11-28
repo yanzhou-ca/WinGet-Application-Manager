@@ -370,6 +370,7 @@ function Test-ModuleIntegrity {
             $file = Get-Item -LiteralPath $fullPath -ErrorAction Stop
             if ($file.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 [void]$violations.Add("Module file is a reparse point: $relativePath")
+                $entryIndex++
                 continue
             }
             $actualHash = (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256 -ErrorAction Stop).Hash

@@ -73,6 +73,52 @@ Describe 'RemediationTrust import and policy snapshot boundaries' {
             Mock Test-DeploymentOperationPreflight {
                 [PSCustomObject]@{ Passed = $true; Errors = @() }
             }
+            # The canonical snapshot takes SourceDetails from the machine's configured sources.
+            Mock Get-WinGetConfiguredSourceDetails {
+                $map = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                foreach ($s in @(
+                    @{ Name = 'winget'; Argument = 'https://cdn.winget.microsoft.com/cache'; Identifier = 'Microsoft.Winget.Source_8wekyb3d8bbwe'; Type = 'Microsoft.PreIndexed.Package' },
+                    @{ Name = 'corp'; Argument = 'https://corp.example.invalid/api'; Identifier = 'CorpSource'; Type = 'Microsoft.Rest' }
+                )) { $map[$s.Name] = [PSCustomObject]$s }
+                return , $map
+            }
+        }
+
+        It 'emits a winget-valid snapshot: $schema plus SourceDetails from the configured source' {
+            $userPath = Write-ImportFixture 'schema.json' @{
+                Packages = @(@{ PackageId = 'Git.Git'; Source = 'winget' })
+            }
+            Mock Test-DeploymentPreflight { [PSCustomObject]@{ Passed = $true; Errors = @() } }
+            Mock Invoke-WinGetCommand {
+                param($Arguments)
+                $index = [array]::IndexOf($Arguments, '--import-file')
+                $script:capturedImports.Add([System.IO.File]::ReadAllText($Arguments[$index + 1]))
+                [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ''; ErrorMessage = '' }
+            }
+
+            (Import-WinGetPackages -FilePath $userPath).Success | Should -BeTrue
+
+            $canonical = $script:capturedImports[0] | ConvertFrom-Json
+            $canonical.'$schema' | Should -Be 'https://aka.ms/winget-packages.schema.2.0.json'
+            $details = $canonical.Sources[0].SourceDetails
+            $details.Name | Should -Be 'winget'
+            $details.Identifier | Should -Be 'Microsoft.Winget.Source_8wekyb3d8bbwe'
+            $details.Argument | Should -Be 'https://cdn.winget.microsoft.com/cache'
+            $details.Type | Should -Be 'Microsoft.PreIndexed.Package'
+        }
+
+        It 'refuses an import whose source is not configured on this machine without invoking winget' {
+            $userPath = Write-ImportFixture 'unconfigured.json' @{
+                Packages = @(@{ PackageId = 'Contoso.Tool'; Source = 'elsewhere' })
+            }
+            Mock Test-DeploymentPreflight { [PSCustomObject]@{ Passed = $true; Errors = @() } }
+            Mock Invoke-WinGetCommand { throw 'winget must not be invoked for an unconfigured source.' }
+
+            $result = Import-WinGetPackages -FilePath $userPath
+
+            $result.Success | Should -BeFalse
+            $result.ErrorMessage | Should -Match 'not configured'
+            Should -Invoke Invoke-WinGetCommand -Times 0 -Exactly
         }
 
         It 'accepts canonical Sources and preflights the normalized package before importing a canonical temporary snapshot' {

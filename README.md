@@ -74,6 +74,8 @@ files). See [CONTRIBUTING.md](CONTRIBUTING.md) for details.
 | Variable | Effect |
 | --- | --- |
 | `WINGETAPP_DEPLOYMENT_POLICY` | Path to a deployment policy JSON file, loaded at start-up. If it is set but the file is missing or invalid, deployment preflight fails closed. |
+| `WINGETAPP_REQUIRE_SIGNED_POLICY=1` | Requires the deployment policy to carry a valid Authenticode signature. Signed policies use a `.ps1` container: the JSON policy followed by the signature block (it is parsed, never executed). |
+| `WINGETAPP_POLICY_SIGNER_THUMBPRINT` | With a signed policy, also requires the signing certificate to have this thumbprint. |
 | `WINGETAPP_TIMEOUT_<KEY>` | Overrides a winget timeout in seconds, e.g. `WINGETAPP_TIMEOUT_WINGETINSTALL=3600` (keys: `WINGETVERSION`, `WINGETCAPABILITY`, `WINGETLIST`, `WINGETSEARCH`, `WINGETINSTALL`, `WINGETIMPORT`, `WINGETDOWNLOAD`, `WINGETCONFIGURE`). |
 | `WINGETAPP_TELEMETRY_OPTOUT=1` | Disables the local observability event log. |
 | `WINGETAPP_REQUIRE_INTEGRITY=1` | Refuses to start unless `manifest.json` verifies every module. |

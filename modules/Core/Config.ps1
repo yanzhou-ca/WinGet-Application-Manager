@@ -270,7 +270,9 @@ function Test-SettingsJsonShape {
         throw 'CategoryMappings must be a JSON object.'
     }
     foreach ($property in @($mappings.PSObject.Properties)) {
-        if ($property.Value -isnot [System.Array]) {
+        # A category with a single keyword was written as a bare string by earlier versions
+        # (the settings grid's pipeline unrolled one-element arrays). Accept it as a one-item list.
+        if ($property.Value -isnot [System.Array] -and $property.Value -isnot [string]) {
             throw "CategoryMappings.$($property.Name) must be an array of strings."
         }
         foreach ($keyword in @($property.Value)) {
@@ -284,6 +286,32 @@ function Test-SettingsJsonShape {
         }
     }
     return $true
+}
+
+<#
+.SYNOPSIS
+    Returns the categories the user removed in the settings grid.
+.DESCRIPTION
+    Save-Settings merges with the file on disk so concurrent writers keep each other's categories;
+    an explicit removal therefore has to be passed as DeletedCategories or it would be merged back.
+#>
+function Get-RemovedSettingsCategory {
+    [CmdletBinding()]
+    [OutputType([string[]])]
+    param(
+        [AllowNull()][AllowEmptyCollection()][object[]]$OriginalItems,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$NewMappings
+    )
+
+    $kept = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($key in @($NewMappings.Keys)) { [void]$kept.Add([string]$key) }
+    $removed = [System.Collections.Generic.List[string]]::new()
+    foreach ($item in @($OriginalItems)) {
+        if (-not $item -or [string]::IsNullOrWhiteSpace([string]$item.Key)) { continue }
+        $name = ([string]$item.Key).Trim()
+        if (-not $kept.Contains($name) -and -not $removed.Contains($name)) { $removed.Add($name) }
+    }
+    return , $removed.ToArray()
 }
 
 function Get-ApplicationSettings {
@@ -401,13 +429,17 @@ try {
         }
     }
 
+    $explicitCategories = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     if ($Settings.ContainsKey('CategoryMappings')) {
         if ($Settings.CategoryMappings -isnot [System.Collections.IDictionary]) { throw 'CategoryMappings must be a dictionary.' }
         foreach ($key in @($Settings.CategoryMappings.Keys)) {
             $value = $Settings.CategoryMappings[$key]
+            # A category with one keyword arrives as a bare string (pipelines unroll one-item arrays).
+            if ($value -is [string]) { $value = @($value) }
             if ($value -isnot [System.Array]) { throw "CategoryMappings.$key must be an array of strings." }
             foreach ($keyword in @($value)) { if ($keyword -isnot [string]) { throw "CategoryMappings.$key contains a non-string value." } }
             $mergedMappings[$key] = @($value)
+            [void]$explicitCategories.Add([string]$key)
         }
         $builtIn = (Get-DefaultSettings).CategoryMappings
         foreach ($category in @($builtIn.Keys)) {
@@ -417,6 +449,9 @@ try {
     if ($Settings.ContainsKey('DeletedCategories')) {
         foreach ($category in @($Settings.DeletedCategories)) { if ($category -is [string]) { [void]$deleted.Add($category) } }
     }
+    # A category this save writes is live again, even if an earlier save deleted it (for example a
+    # built-in category that the user removed and later re-created).
+    $deleted = @($deleted | Where-Object { -not $explicitCategories.Contains($_) })
     if ($Settings.ContainsKey('CategoryMappings')) {
         foreach ($category in @($deleted)) { [void]$mergedMappings.Remove($category) }
         $toSave['CategoryMappings'] = $mergedMappings
@@ -776,7 +811,7 @@ try {
                         $duplicateCategories += $categoryName
                         continue
                     }
-                    $values = $item.Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique
+                    $values = @($item.Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
                     if ($values.Count -gt 0) {
                         $newMappings[$categoryName] = $values
                     } else {
@@ -803,7 +838,8 @@ try {
                 return
             }
 
-            $saved = Save-Settings -Settings @{ CategoryMappings = $newMappings } -PassThru
+            $removedCategories = Get-RemovedSettingsCategory -OriginalItems $originalItems -NewMappings $newMappings
+            $saved = Save-Settings -Settings @{ CategoryMappings = $newMappings; DeletedCategories = $removedCategories } -PassThru
             if (-not $saved) { return }
             $Script:State.CategoryMappings = $newMappings
             Initialize-CategoryPatterns -CategoryMappings $newMappings
@@ -834,7 +870,7 @@ try {
                         $duplicateCategories += $categoryName
                         continue
                     }
-                    $values = $item.Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique
+                    $values = @($item.Value.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
                     if ($values.Count -gt 0) {
                         $newMappings[$categoryName] = $values
                     } else {
@@ -861,7 +897,8 @@ try {
                 return
             }
 
-            $saved = Save-Settings -Settings @{ CategoryMappings = $newMappings } -PassThru
+            $removedCategories = Get-RemovedSettingsCategory -OriginalItems $originalItems -NewMappings $newMappings
+            $saved = Save-Settings -Settings @{ CategoryMappings = $newMappings; DeletedCategories = $removedCategories } -PassThru
             if (-not $saved) { return }
             $Script:State.CategoryMappings = $newMappings
             Initialize-CategoryPatterns -CategoryMappings $newMappings

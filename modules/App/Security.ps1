@@ -548,6 +548,43 @@ function Initialize-DeploymentPolicyFromEnvironment {
 
 <#
 .SYNOPSIS
+    Returns a plain copy of the pin registry that can be passed to a background job.
+#>
+function Get-PinRegistrySnapshot {
+    [CmdletBinding()]
+    [OutputType([System.Collections.Hashtable])]
+    param()
+
+    $snapshot = @{}
+    if ($Script:State -and $null -ne $Script:State.PinRegistry) {
+        foreach ($key in @($Script:State.PinRegistry.Keys)) { $snapshot[[string]$key] = [string]$Script:State.PinRegistry[$key] }
+    }
+    return $snapshot
+}
+
+<#
+.SYNOPSIS
+    Rebuilds the deployment policy and pin registry inside a background job.
+.DESCRIPTION
+    Start-Job runs in a separate process whose state starts empty, so policy checks there would
+    silently use the built-in default policy and an empty PinRegistry. Re-load the policy from the
+    same environment variable the main process used (re-verifying any signature) and seed the pins
+    the caller captured with Get-PinRegistrySnapshot.
+#>
+function Initialize-BackgroundJobDeploymentContext {
+    [CmdletBinding()]
+    param([AllowNull()][System.Collections.IDictionary]$PinRegistry)
+
+    Initialize-DeploymentPolicyFromEnvironment
+    if ($PinRegistry -and $Script:State -and $null -ne $Script:State.PinRegistry) {
+        foreach ($key in @($PinRegistry.Keys)) {
+            $Script:State.PinRegistry[[string]$key] = [string]$PinRegistry[$key]
+        }
+    }
+}
+
+<#
+.SYNOPSIS
     Evaluates deployment policy compliance for a set of applications.
 
 .DESCRIPTION

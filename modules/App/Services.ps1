@@ -437,14 +437,22 @@ function Get-ApplicationOperationArguments {
     $operationArgs.Add('--exact')
 
     $source = [string]$Application.Source
-    if ([string]::IsNullOrWhiteSpace($source) -or $source.Trim().Equals('unknown', [System.StringComparison]::OrdinalIgnoreCase)) {
+    $sourceIsKnown = -not ([string]::IsNullOrWhiteSpace($source) -or
+        $source.Trim().Equals('unknown', [System.StringComparison]::OrdinalIgnoreCase))
+    # Installs pin an unknown source to winget so policy-approved sources are always explicit.
+    # An uninstall must not: apps that winget lists without a source (plain ARP / MSIX entries)
+    # cannot be found under --source winget, so forcing it would make them impossible to remove.
+    if (-not $sourceIsKnown -and $OperationType -eq 'Install') {
         $source = 'winget'
+        $sourceIsKnown = $true
     }
-    if (-not (Test-WinGetOptionValue -Value $source -Description 'Source')) {
-        throw 'Source cannot begin with a dash.'
+    if ($sourceIsKnown) {
+        if (-not (Test-WinGetOptionValue -Value $source -Description 'Source')) {
+            throw 'Source cannot begin with a dash.'
+        }
+        $operationArgs.Add('--source')
+        $operationArgs.Add($source.Trim())
     }
-    $operationArgs.Add('--source')
-    $operationArgs.Add($source.Trim())
 
     if ($OperationType -eq 'Install') {
         foreach ($versionProperty in @('DesiredVersion', 'PinnedVersion')) {
@@ -1220,6 +1228,51 @@ function Get-WinGetImportPackageCount {
 .PARAMETER FilePath
     The path to the import file containing package specifications.
 #>
+function Get-WinGetConfiguredSourceDetails {
+    <#
+    .SYNOPSIS
+        Returns the configured WinGet sources keyed by name (case-insensitive).
+    .DESCRIPTION
+        Parses "winget source export", which prints one JSON object per configured source with the
+        Arg/Identifier/Name/Type values that an import file's SourceDetails must carry. Throws when
+        the export fails so an import is never attempted with guessed source identities.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Collections.Generic.Dictionary[string, object]])]
+    param()
+
+    $export = Export-WinGetSource
+    if (-not $export -or -not $export.Success) {
+        $reason = if ($export -and $export.ErrorMessage) { $export.ErrorMessage } else { 'no output' }
+        throw "Unable to read the configured WinGet sources: $reason"
+    }
+
+    $details = [System.Collections.Generic.Dictionary[string, object]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($line in ([string]$export.Output -split "\r?\n")) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed.StartsWith('{')) { continue }
+        try { $entry = $trimmed | ConvertFrom-Json -ErrorAction Stop }
+        catch { continue }
+        $values = @{}
+        foreach ($field in @('Name', 'Arg', 'Identifier', 'Type')) {
+            $property = $entry.PSObject.Properties[$field]
+            if (-not $property -or $property.Value -isnot [string] -or [string]::IsNullOrWhiteSpace($property.Value)) {
+                $values = $null
+                break
+            }
+            $values[$field] = $property.Value.Trim()
+        }
+        if ($null -eq $values) { continue }
+        $details[$values.Name] = [PSCustomObject]@{
+            Name       = $values.Name
+            Argument   = $values.Arg
+            Identifier = $values.Identifier
+            Type       = $values.Type
+        }
+    }
+    return , $details
+}
+
 function Import-WinGetPackages {
     [CmdletBinding()]
     param(
@@ -1449,13 +1502,45 @@ function Import-WinGetPackages {
             }
             $packagesBySource[$app.Source].Add($canonicalPackage)
         }
-        $canonicalSources = foreach ($sourceName in $sourceOrder) {
-            [ordered]@{
-                SourceDetails = [ordered]@{ Name = $sourceName }
-                Packages = @($packagesBySource[$sourceName].ToArray())
+        if ($sourceOrder.Count -eq 0) {
+            throw 'Import file contains no packages to import.'
+        }
+
+        # winget validates the import file against packages.schema.2.0 (which requires $schema and
+        # SourceDetails Argument/Identifier/Name/Type) and matches sources by Identifier. Take those
+        # details from the sources configured on this machine, never from the input file.
+        $configuredSources = Get-WinGetConfiguredSourceDetails
+        $missingSources = @($sourceOrder | Where-Object { -not $configuredSources.ContainsKey($_) })
+        if ($missingSources.Count -gt 0) {
+            $message = "Import requires WinGet source(s) that are not configured on this machine: $($missingSources -join ', ')."
+            Write-LogMessage $message -Level Error
+            return [PSCustomObject]@{
+                Success = $false
+                ExitCode = -1
+                InstalledCount = 0
+                FailedCount = $packageCount
+                Output = ''
+                ErrorMessage = $message
             }
         }
-        $canonicalManifest = [ordered]@{ Sources = @($canonicalSources) }
+
+        $canonicalSources = foreach ($sourceName in $sourceOrder) {
+            $details = $configuredSources[$sourceName]
+            [ordered]@{
+                Packages = @($packagesBySource[$sourceName].ToArray())
+                SourceDetails = [ordered]@{
+                    Argument   = $details.Argument
+                    Identifier = $details.Identifier
+                    Name       = $details.Name
+                    Type       = $details.Type
+                }
+            }
+        }
+        $canonicalManifest = [ordered]@{
+            '$schema' = 'https://aka.ms/winget-packages.schema.2.0.json'
+            CreationDate = [datetime]::UtcNow.ToString('o')
+            Sources = @($canonicalSources)
+        }
         $canonicalBytes = [System.Text.Encoding]::UTF8.GetBytes(($canonicalManifest | ConvertTo-Json -Depth 5))
 
         $tempImportPath = [System.IO.Path]::Combine(

@@ -74,6 +74,10 @@ try {
     })
 
     $window.Add_Closing({
+        # Name the event args: inside the catch block below, $_ is the ErrorRecord, so setting
+        # Cancel on $_ there would itself throw out of the Closing event.
+        param($closingSender, $closingArgs)
+        $null = $closingSender
         try {
             $unsavedDocs = @($Script:State.OpenDocuments | Where-Object { $_.IsModified })
             if ($unsavedDocs.Count -gt 0) {
@@ -83,13 +87,13 @@ try {
                     "Unsaved Changes", "YesNoCancel", "Warning"
                 )
                 if ($result -eq "Cancel") {
-                    $_.Cancel = $true
+                    $closingArgs.Cancel = $true
                     return
                 }
                 if ($result -eq "Yes") {
                     if (-not (Save-AllModifiedDocuments -Documents $unsavedDocs)) {
                         Write-LogMessage "Unable to save all modified lists. Close operation cancelled." -Level Error -ShowPopup $true
-                        $_.Cancel = $true
+                        $closingArgs.Cancel = $true
                         return
                     }
                 }
@@ -100,7 +104,7 @@ try {
             # an exception escaping here unwinds through ShowDialog and ends the process
             # with exit code 1 after the window had been running fine.
             Write-LogMessage "Error while handling window close: $($_.Exception.Message)" -Level Error
-            $_.Cancel = $true
+            $closingArgs.Cancel = $true
         }
     })
 

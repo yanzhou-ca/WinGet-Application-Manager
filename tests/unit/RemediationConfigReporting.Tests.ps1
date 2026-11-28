@@ -101,13 +101,12 @@ Save-Settings -Settings @{ CategoryMappings = @{ $Category = @($Category) } } -P
     It 'preserves an existing report when serialization fails' {
         $path = Join-Path $script:tmp 'inventory.json'
         [System.IO.File]::WriteAllText($path, 'ORIGINAL')
-        Mock Write-Utf8NoBomFile {
-            param($Path, $Content)
-            [System.IO.File]::WriteAllText($Path, 'PARTIAL')
-            throw 'simulated disk full'
-        }
+        # Export-Report writes through Write-ReportAtomicFile (temp file + replace), so fail the
+        # serialization step itself. Mocking the old Write-Utf8NoBomFile writer here was a no-op
+        # that only passed while every report overwrite was failing.
+        Mock ConvertTo-Json { throw 'simulated serialization failure' }
 
-        $result = Export-Report -Data @() -Kind Inventory -Format Json -Path $path
+        $result = Export-Report -Data @([PSCustomObject]@{ Name = 'A'; PackageId = 'A.App' }) -Kind Inventory -Format Json -Path $path
 
         $result | Should -BeNullOrEmpty
         [System.IO.File]::ReadAllText($path) | Should -Be 'ORIGINAL'

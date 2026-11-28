@@ -1161,6 +1161,64 @@ function Test-WinGetServiceFailure {
     return (Test-TransientWinGetFailure -ExitCode $ExitCode -ErrorMessage $ErrorMessage)
 }
 
+function Get-WinGetAppInstallerExecutable {
+    <#
+    .SYNOPSIS
+        Returns winget.exe inside the current user's registered Microsoft.DesktopAppInstaller package.
+    .DESCRIPTION
+        Uses the AppX API rather than listing Program Files\WindowsApps, which a non-packaged process
+        such as Windows PowerShell 5.1 is not allowed to enumerate. The package family name is derived
+        from the publisher certificate, so a look-alike package cannot claim it.
+    #>
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param()
+
+    if (-not (Get-Command -Name Get-AppxPackage -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $package = @(Get-AppxPackage -Name 'Microsoft.DesktopAppInstaller' -ErrorAction Stop) |
+            Where-Object { $_.PackageFamilyName -eq 'Microsoft.DesktopAppInstaller_8wekyb3d8bbwe' -and $_.InstallLocation } |
+            Sort-Object -Property @{ Expression = { try { [version]$_.Version } catch { [version]'0.0' } } } -Descending |
+            Select-Object -First 1
+        if (-not $package) { return $null }
+        $candidate = Join-Path ([string]$package.InstallLocation) 'winget.exe'
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return [System.IO.Path]::GetFullPath($candidate) }
+    }
+    catch {
+        Write-Debug "App Installer package lookup failed: $($_.Exception.Message)"
+    }
+    return $null
+}
+
+function Test-WinGetAppInstallerPackageTrusted {
+    [CmdletBinding()]
+    [OutputType([System.Boolean])]
+    param([AllowNull()][string]$PackageRoot)
+
+    # Positive results are cached per session: this runs before every winget call and the AppX
+    # query costs about a second. A package update changes the path, which forces a re-check.
+    if ($Script:WinGetTrustedAppInstallerPath -and
+        (Test-Path -LiteralPath $Script:WinGetTrustedAppInstallerPath -PathType Leaf)) {
+        return $true
+    }
+
+    $packageExe = Get-WinGetAppInstallerExecutable
+    if ([string]::IsNullOrWhiteSpace($packageExe)) { return $false }
+    if ([string]::IsNullOrWhiteSpace($PackageRoot)) { return $false }
+    $rootPrefix = [System.IO.Path]::GetFullPath($PackageRoot).TrimEnd('\') + '\'
+    if (-not $packageExe.StartsWith($rootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+
+    if (Get-Command -Name Get-AuthenticodeSignature -ErrorAction SilentlyContinue) {
+        try {
+            $signature = Get-AuthenticodeSignature -LiteralPath $packageExe
+            if ($signature.Status -ne [System.Management.Automation.SignatureStatus]::Valid) { return $false }
+        }
+        catch { return $false }
+    }
+    $Script:WinGetTrustedAppInstallerPath = $packageExe
+    return $true
+}
+
 function Test-WinGetTrustedExecutable {
     param(
         [Parameter(Mandatory)][string]$Path,
@@ -1183,6 +1241,17 @@ function Test-WinGetTrustedExecutable {
     }
     if (-not $isAlias -and -not $isPackage) { return $false }
     if (-not (Test-Path -LiteralPath $fullPath -PathType Leaf)) { return $false }
+
+    if ($isAlias) {
+        $aliasItem = Get-Item -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue
+        if ($aliasItem -and ($aliasItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            # The real per-user winget.exe is an App Execution Alias: an AppExecLink reparse point that
+            # cannot be opened for reading, so Get-AuthenticodeSignature always throws on it ("The file
+            # cannot be accessed by the system"). Trust it only when the package it activates is the
+            # registered Microsoft.DesktopAppInstaller and that package's winget.exe is validly signed.
+            return (Test-WinGetAppInstallerPackageTrusted -PackageRoot $PackageRoot)
+        }
+    }
 
     # Elevated callers never fall back to an unverified file, even in a WindowsApps directory.
     if (Get-Command -Name Get-AuthenticodeSignature -ErrorAction SilentlyContinue) {
@@ -1326,6 +1395,8 @@ $Script:CircuitBreaker = [PSCustomObject]@{
     ProbeTickets = @{}
 }
 $Script:CircuitBreakerSyncRoot = [object]::new()
+# Session cache for Test-WinGetAppInstallerPackageTrusted (validated App Installer winget.exe).
+$Script:WinGetTrustedAppInstallerPath = $null
 
 function Get-CircuitBreakerValue {
     param(

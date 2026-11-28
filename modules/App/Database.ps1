@@ -156,10 +156,13 @@ function Merge-ApplicationDatabaseResults {
     foreach ($rawApp in $DiscoveredApps) {
         $app = ConvertTo-DatabaseApplicationInfo -Application $rawApp
         if (-not $app -or [string]::IsNullOrWhiteSpace($app.PackageId)) { continue }
-        if (-not $updateQuerySucceeded -and $previousApplications.ContainsKey($app.PackageId)) {
+        # The update query failed: keep the last known update flags instead of reporting "no update".
+        if (-not $updateQuerySucceeded -and $previousApplications -is [System.Collections.IDictionary] -and
+            $previousApplications.Contains($app.PackageId)) {
             $previous = $previousApplications[$app.PackageId]
             Set-ApplicationObjectProperty -Application $app -PropertyName 'HasUpdate' -Value $previous.HasUpdate
             Set-ApplicationObjectProperty -Application $app -PropertyName 'AvailableVersion' -Value $previous.AvailableVersion
+            Update-ApplicationObjectComputedProperties -Application $app
         }
         if ($UpdateCandidates.ContainsKey($app.PackageId)) {
             Set-ApplicationObjectProperty -Application $app -PropertyName 'HasUpdate' -Value $true
