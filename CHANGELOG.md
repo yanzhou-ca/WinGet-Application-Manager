@@ -4,7 +4,9 @@ All notable changes to WinGet Application Manager are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.1] - 2026-11-30
+
+Resolves both console known issues from 1.0.0.
 
 ### Changed
 
@@ -138,4 +140,5 @@ regression test in `tests/unit/ReviewFixes.Tests.ps1` or the suite noted.
 - Start-up is about 0.5 s slower on Windows PowerShell 5.1 because the installer-cache interop type
   is compiled when the app loads.
 
+[1.0.1]: https://github.com/yanzhou-ca/WinGet-Application-Manager/releases/tag/v1.0.1
 [1.0.0]: https://github.com/yanzhou-ca/WinGet-Application-Manager/releases/tag/v1.0.0
