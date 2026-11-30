@@ -33,9 +33,9 @@
                   },
                   {
                       "Path":  "Console/Mode.ps1",
-                      "Hash":  "D4D413E315BC7AED7ABD580253AB0820D23AE30597ADDE0F08AA7BCC80083532",
+                      "Hash":  "A9ADF8F2800E603072D3D1BCE4EA8B82354FBB5969D268EFE1E20CB18DCC5759",
                       "Required":  true,
-                      "Size":  102659
+                      "Size":  110231
                   },
                   {
                       "Path":  "Core/CacheOptimizer.ps1",

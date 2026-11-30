@@ -95,12 +95,18 @@ while ($true) { Start-Sleep -Milliseconds 100 }
         }
 
         function script:New-ValidCheckpoint {
-            param([string]$PlanId = 'trusted-plan', [string]$OperationType = 'Install')
+            param([string]$PlanId = 'trusted-plan', [string]$OperationType = 'Install', [ApplicationInfo]$Application)
             $state = New-ConsoleCheckpointState -OperationType $OperationType -PlanId $PlanId
-            $state.Results = @([PSCustomObject]@{
+            $entry = [PSCustomObject]@{
                 Name = 'A'; PackageId = 'A.App'; Success = $true; ExitCode = 0; DurationMs = 1
                 ErrorMessage = ''; UpdatedAtUtc = [datetime]::UtcNow.ToString('o')
-            })
+            }
+            # A success is reusable only for the package state recorded before the operation.
+            if ($Application) {
+                $entry | Add-Member -NotePropertyName TargetFingerprint -NotePropertyValue (
+                    Get-ConsoleApplicationTargetFingerprint -OperationType $OperationType -Application $Application)
+            }
+            $state.Results = @($entry)
             return $state
         }
 
@@ -165,6 +171,8 @@ while ($true) { Start-Sleep -Milliseconds 100 }
         Mock Save-ConsoleCheckpointState {}
         Mock Remove-ConsoleCheckpointState {}
         Mock Update-ApplicationDatabase {}
+        # Parallel apply resolves winget through the trusted resolver; jobs are mocked, never launched.
+        Mock Get-WinGetExecutablePath { 'C:\fake\winget.exe' }
         Mock Write-LogMessage {}
         Mock Get-CommandTimeoutSeconds { 5 }
     }
@@ -410,7 +418,8 @@ while ($true) { Start-Sleep -Milliseconds 100 }
             @{ Case = 'a non-boolean success status' },
             @{ Case = 'an unknown explicit status' },
             @{ Case = 'a timestamp six minutes in the future' },
-            @{ Case = 'a timestamp eight days old' }
+            @{ Case = 'a timestamp eight days old' },
+            @{ Case = 'a malformed target fingerprint' }
         ) {
             $checkpointPath = Join-Path $script:tmp ('invalid-' + [guid]::NewGuid().ToString('N') + '.json')
             $state = New-ValidCheckpoint
@@ -427,6 +436,7 @@ while ($true) { Start-Sleep -Milliseconds 100 }
                 'an unknown explicit status' { $state.Results[0] | Add-Member -NotePropertyName Status -NotePropertyValue 'Surprise' }
                 'a timestamp six minutes in the future' { $state.UpdatedAtUtc = [datetime]::UtcNow.AddMinutes(6).ToString('o') }
                 'a timestamp eight days old' { $state.UpdatedAtUtc = [datetime]::UtcNow.AddDays(-8).ToString('o') }
+                'a malformed target fingerprint' { $state.Results[0] | Add-Member -NotePropertyName TargetFingerprint -NotePropertyValue 'not-a-hash' }
             }
             if ($Case -ne 'a missing checkpoint' -and $Case -ne 'corrupt JSON') {
                 [System.IO.File]::WriteAllText($checkpointPath, ($state | ConvertTo-Json -Depth 8))
@@ -451,8 +461,8 @@ while ($true) { Start-Sleep -Milliseconds 100 }
 
         It 'accepts a fresh valid success and skips the completed package' {
             $checkpointPath = Join-Path $script:tmp 'valid-resume.json'
-            [System.IO.File]::WriteAllText($checkpointPath, ((New-ValidCheckpoint) | ConvertTo-Json -Depth 8))
             $a = [ApplicationInfo]::new('A', 'A.App'); $a.Source = 'winget'
+            [System.IO.File]::WriteAllText($checkpointPath, ((New-ValidCheckpoint -Application $a) | ConvertTo-Json -Depth 8))
             Mock Invoke-WinGetCommand { throw 'A fresh success must skip package work.' }
 
             $report = Invoke-ConsoleApplyPlan -PlanBundle (New-ApplyPlan -Applications @($a)) -CheckpointPath $checkpointPath -ResumeFromCheckpoint
@@ -465,10 +475,10 @@ while ($true) { Start-Sleep -Milliseconds 100 }
 
         It 'does not skip work for a stale Success entry' {
             $checkpointPath = Join-Path $script:tmp 'stale-entry.json'
-            $state = New-ValidCheckpoint
+            $a = [ApplicationInfo]::new('A', 'A.App'); $a.Source = 'winget'
+            $state = New-ValidCheckpoint -Application $a
             $state.Results[0].UpdatedAtUtc = [datetime]::UtcNow.AddDays(-8).ToString('o')
             [System.IO.File]::WriteAllText($checkpointPath, ($state | ConvertTo-Json -Depth 8))
-            $a = [ApplicationInfo]::new('A', 'A.App'); $a.Source = 'winget'
             Mock Invoke-WinGetCommand { [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ''; ErrorMessage = '' } }
 
             $report = Invoke-ConsoleApplyPlan -PlanBundle (New-ApplyPlan -Applications @($a)) -CheckpointPath $checkpointPath -ResumeFromCheckpoint
@@ -478,10 +488,24 @@ while ($true) { Start-Sleep -Milliseconds 100 }
             $report.AttemptedCount | Should -Be 1
             Should -Invoke Invoke-WinGetCommand -Times 1 -Exactly
         }
+
+        It 'does not skip a success recorded without a target fingerprint' {
+            $checkpointPath = Join-Path $script:tmp 'no-fingerprint.json'
+            [System.IO.File]::WriteAllText($checkpointPath, ((New-ValidCheckpoint) | ConvertTo-Json -Depth 8))
+            $a = [ApplicationInfo]::new('A', 'A.App'); $a.Source = 'winget'
+            Mock Invoke-WinGetCommand { [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ''; ErrorMessage = '' } }
+
+            $report = Invoke-ConsoleApplyPlan -PlanBundle (New-ApplyPlan -Applications @($a)) -CheckpointPath $checkpointPath -ResumeFromCheckpoint
+
+            $report.SkippedFromCheckpointCount | Should -Be 0
+            $report.AttemptedCount | Should -Be 1
+        }
     }
 
-    Context 'plan fingerprint live state' {
-        It 'changes the fingerprint when <Property> changes' -ForEach @(
+    Context 'plan identity and per-package checkpoint validity' {
+        BeforeEach { $ConsoleParallelism = 1 }
+
+        It 'keeps the plan ID when live package state <Property> changes' -ForEach @(
             @{ Property = 'IsInstalled'; ChangedValue = $false },
             @{ Property = 'CurrentVersion'; ChangedValue = '1.1' },
             @{ Property = 'HasUpdate'; ChangedValue = $false },
@@ -492,42 +516,141 @@ while ($true) { Start-Sleep -Milliseconds 100 }
             $target = [PSCustomObject]@{
                 Applications = @($app); UnresolvedPackageIds = @(); SelectionHints = @('package-ids')
                 Ring = 'All'; RingPercent = 100; RingExcluded = @()
+                Selectors = [PSCustomObject]@{ PackageIds = @('a.app'); SearchTerm = ''; JsonPath = ''; UpdatesOnly = $false }
             }
             $before = Get-ConsolePlanFingerprint -OperationType Install -TargetSet $target
             $app.$Property = $ChangedValue
             $after = Get-ConsolePlanFingerprint -OperationType Install -TargetSet $target
 
-            $after | Should -Not -Be $before
+            # Installing a package changes exactly this state, so it must not change plan identity.
+            $after | Should -Be $before
         }
 
-        It 'invalidates a successful checkpoint after an external <Change>' -ForEach @(
-            @{ Change = 'uninstall'; OperationType = 'Uninstall' },
-            @{ Change = 'update'; OperationType = 'Install' },
-            @{ Change = 'pin'; OperationType = 'Install' }
+        It 'keeps the plan ID when a completed package leaves an updates-only target set' {
+            $a = [ApplicationInfo]::new('A', 'A.App'); $b = [ApplicationInfo]::new('B', 'B.App')
+            $selectors = [PSCustomObject]@{ PackageIds = @(); SearchTerm = ''; JsonPath = ''; UpdatesOnly = $true }
+            $both = [PSCustomObject]@{ Applications = @($a, $b); UnresolvedPackageIds = @(); SelectionHints = @('updates-only'); Ring = 'All'; RingPercent = 100; RingExcluded = @(); Selectors = $selectors }
+            $onlyB = [PSCustomObject]@{ Applications = @($b); UnresolvedPackageIds = @(); SelectionHints = @('updates-only'); Ring = 'All'; RingPercent = 100; RingExcluded = @(); Selectors = $selectors }
+
+            (Get-ConsolePlanFingerprint -OperationType Install -TargetSet $onlyB) | Should -Be (Get-ConsolePlanFingerprint -OperationType Install -TargetSet $both)
+        }
+
+        It 'changes the plan ID when the request changes (<Change>)' -ForEach @(
+            @{ Change = 'operation' }, @{ Change = 'ring' }, @{ Change = 'package IDs' },
+            @{ Change = 'search term' }, @{ Change = 'JSON list' }, @{ Change = 'updates-only' }
+        ) {
+            $app = [ApplicationInfo]::new('A', 'A.App')
+            $newTarget = {
+                param($Selectors, $Ring = 'All', $Percent = 100)
+                [PSCustomObject]@{ Applications = @($app); UnresolvedPackageIds = @(); SelectionHints = @('package-ids'); Ring = $Ring; RingPercent = $Percent; RingExcluded = @(); Selectors = $Selectors }
+            }
+            $baseSelectors = [PSCustomObject]@{ PackageIds = @('a.app'); SearchTerm = ''; JsonPath = ''; UpdatesOnly = $false }
+            $base = Get-ConsolePlanFingerprint -OperationType Install -TargetSet (& $newTarget $baseSelectors)
+            $changedSelectors = [PSCustomObject]@{ PackageIds = @('a.app'); SearchTerm = ''; JsonPath = ''; UpdatesOnly = $false }
+            $operation = 'Install'; $ring = 'All'; $percent = 100
+            switch ($Change) {
+                'operation' { $operation = 'Uninstall' }
+                'ring' { $ring = 'Pilot'; $percent = 20 }
+                'package IDs' { $changedSelectors.PackageIds = @('a.app', 'b.app') }
+                'search term' { $changedSelectors.SearchTerm = 'editor' }
+                'JSON list' { $changedSelectors.JsonPath = 'c:\lists\team.json' }
+                'updates-only' { $changedSelectors.UpdatesOnly = $true }
+            }
+
+            $changed = Get-ConsolePlanFingerprint -OperationType $operation -TargetSet (& $newTarget $changedSelectors $ring $percent)
+
+            $changed | Should -Not -Be $base
+        }
+
+        It 'changes the package target fingerprint when <Property> changes' -ForEach @(
+            @{ Property = 'IsInstalled'; ChangedValue = $false },
+            @{ Property = 'CurrentVersion'; ChangedValue = '1.1' },
+            @{ Property = 'HasUpdate'; ChangedValue = $false },
+            @{ Property = 'AvailableVersion'; ChangedValue = '2.1' },
+            @{ Property = 'DesiredVersion'; ChangedValue = '1.5' },
+            @{ Property = 'Source'; ChangedValue = 'corp' }
+        ) {
+            $app = [ApplicationInfo]::new('A', 'A.App'); $app.Source = 'winget'
+            $app.IsInstalled = $true; $app.CurrentVersion = '1.0'; $app.HasUpdate = $true; $app.AvailableVersion = '2.0'
+            $before = Get-ConsoleApplicationTargetFingerprint -OperationType Install -Application $app
+            $app.$Property = $ChangedValue
+
+            (Get-ConsoleApplicationTargetFingerprint -OperationType Install -Application $app) | Should -Not -Be $before
+        }
+
+        It 'changes the package target fingerprint when a registry pin is added' {
+            $app = [ApplicationInfo]::new('A', 'A.App'); $app.Source = 'winget'
+            $before = Get-ConsoleApplicationTargetFingerprint -OperationType Install -Application $app
+            $Script:State.PinRegistry['a.app'] = '1.5'
+
+            (Get-ConsoleApplicationTargetFingerprint -OperationType Install -Application $app) | Should -Not -Be $before
+        }
+
+        It 'skips a package whose checkpoint success still matches its live state' {
+            # winget can keep reporting an update after a successful upgrade; resume must not loop.
+            $app = [ApplicationInfo]::new('A', 'A.App'); $app.Source = 'winget'
+            $app.IsInstalled = $true; $app.CurrentVersion = '1.0'; $app.HasUpdate = $true; $app.AvailableVersion = '2.0'
+            $checkpointPath = Join-Path $script:tmp 'still-matching.json'
+            [System.IO.File]::WriteAllText($checkpointPath, ((New-ValidCheckpoint -Application $app) | ConvertTo-Json -Depth 8))
+            Mock Invoke-WinGetCommand { throw 'A matching checkpoint success must be skipped.' }
+
+            $report = Invoke-ConsoleApplyPlan -PlanBundle (New-ApplyPlan -Applications @($app)) -CheckpointPath $checkpointPath -ResumeFromCheckpoint
+
+            $report.Success | Should -BeTrue
+            $report.SkippedFromCheckpointCount | Should -Be 1
+            Should -Invoke Invoke-WinGetCommand -Times 0 -Exactly
+        }
+
+        It 'does not reuse a checkpoint success after an external <Change>' -ForEach @(
+            @{ Change = 'uninstall'; OperationType = 'Uninstall'; ExpectRun = $false },
+            @{ Change = 'update applied'; OperationType = 'Install'; ExpectRun = $false },
+            @{ Change = 'newer update'; OperationType = 'Install'; ExpectRun = $true },
+            @{ Change = 'pin'; OperationType = 'Install'; ExpectRun = $true }
         ) {
             $app = [ApplicationInfo]::new('A', 'A.App'); $app.Source = 'winget'
             $app.IsInstalled = $true; $app.CurrentVersion = '1.0'; $app.HasUpdate = $true; $app.AvailableVersion = '2.0'
             $target = [PSCustomObject]@{
                 Applications = @($app); UnresolvedPackageIds = @(); Errors = @(); Warnings = @(); SelectionHints = @('package-ids')
                 Ring = 'All'; RingPercent = 100; RingExcluded = @()
+                Selectors = [PSCustomObject]@{ PackageIds = @('a.app'); SearchTerm = ''; JsonPath = ''; UpdatesOnly = $false }
             }
             $originalPlan = New-ConsoleDeploymentPlan -TargetSet $target -OperationType $OperationType
-            $checkpointPath = Join-Path $script:tmp "state-$Change.json"
-            [System.IO.File]::WriteAllText($checkpointPath, ((New-ValidCheckpoint -PlanId $originalPlan.Plan.PlanId -OperationType $OperationType) | ConvertTo-Json -Depth 8))
+            $checkpointPath = Join-Path $script:tmp "state-$($Change -replace ' ', '-').json"
+            [System.IO.File]::WriteAllText($checkpointPath, ((New-ValidCheckpoint -PlanId $originalPlan.Plan.PlanId -OperationType $OperationType -Application $app) | ConvertTo-Json -Depth 8))
 
             switch ($Change) {
                 'uninstall' { $app.IsInstalled = $false }
-                'update' { $app.HasUpdate = $false; $app.AvailableVersion = '1.0' }
+                'update applied' { $app.HasUpdate = $false; $app.CurrentVersion = '2.0'; $app.AvailableVersion = '2.0' }
+                'newer update' { $app.AvailableVersion = '3.0' }
                 'pin' { $Script:State.PinRegistry['a.app'] = '1.5' }
             }
             $changedPlan = New-ConsoleDeploymentPlan -TargetSet $target -OperationType $OperationType
-            Mock Invoke-WinGetCommand { throw 'A stale plan must not reuse checkpoint success.' }
+            $script:issued = [System.Collections.Generic.List[object]]::new()
+            Mock Invoke-WinGetCommand {
+                param($Arguments)
+                $script:issued.Add(@($Arguments))
+                [PSCustomObject]@{ Success = $true; ExitCode = 0; Output = ''; ErrorMessage = '' }
+            }
 
-            $changedPlan.Plan.PlanId | Should -Not -Be $originalPlan.Plan.PlanId
-            { Invoke-ConsoleApplyPlan -PlanBundle $changedPlan -CheckpointPath $checkpointPath -ResumeFromCheckpoint } | Should -Throw '*PlanId*'
-            Should -Invoke Invoke-WinGetCommand -Times 0 -Exactly
+            $changedPlan.Plan.PlanId | Should -Be $originalPlan.Plan.PlanId
+            $report = Invoke-ConsoleApplyPlan -PlanBundle $changedPlan -CheckpointPath $checkpointPath -ResumeFromCheckpoint
+
+            $report.SkippedFromCheckpointCount | Should -Be 0
+            $report.Success | Should -BeTrue
+            if ($ExpectRun) {
+                $script:issued.Count | Should -Be 1
+                if ($Change -eq 'pin') {
+                    $args0 = $script:issued[0]
+                    $args0[[array]::IndexOf($args0, '--version') + 1] | Should -Be '1.5'
+                }
+            }
+            else {
+                $script:issued.Count | Should -Be 0
+                $report.NothingToDo | Should -BeTrue
+            }
         }
     }
+
 
     Context 'cross-process apply serialization' {
         It 'rejects a second resume at a barrier while the first apply is executing' {

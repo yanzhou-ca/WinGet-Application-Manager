@@ -218,6 +218,10 @@ try {
                     throw "Checkpoint result for '$packageId' has an invalid status."
                 }
             }
+            if ($entry.PSObject.Properties['TargetFingerprint'] -and
+                ($entry.TargetFingerprint -isnot [string] -or $entry.TargetFingerprint -cnotmatch '^[0-9a-f]{64}$')) {
+                throw "Checkpoint result for '$packageId' has an invalid target fingerprint."
+            }
             if ($entry.PSObject.Properties['UpdatedAtUtc']) {
                 $entryUpdatedAt = ConvertFrom-ConsoleCheckpointTimestamp -Value $entry.UpdatedAtUtc
                 if ($entryUpdatedAt -gt $now.AddMinutes(5)) {
@@ -300,6 +304,43 @@ return ($updatedAt -le $now.AddMinutes(5) -and $updatedAt -ge $now.AddDays(-7))
 .PARAMETER CheckpointPath
     The destination path for the checkpoint file.
 #>
+function New-ConsoleCheckpointEntry {
+    <#
+    .SYNOPSIS
+        Builds one checkpoint result, typed exactly as Get-ConsoleCheckpointState -FailClosed
+        requires, so a resume never rejects a checkpoint that this code wrote.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Application,
+        [Parameter(Mandatory)][bool]$Success,
+        [AllowNull()]$ExitCode,
+        [AllowNull()]$DurationMs,
+        [AllowNull()][AllowEmptyString()][string]$ErrorMessage,
+        [Parameter(Mandatory)][string]$TargetFingerprint
+    )
+
+$parsedExitCode = [long]0
+$exitCodeValue = if ($null -ne $ExitCode -and [long]::TryParse([string]$ExitCode, [ref]$parsedExitCode)) { $parsedExitCode } else { [long]-1 }
+$parsedDuration = [long]0
+if ($null -ne $DurationMs) { [void][long]::TryParse([string]$DurationMs, [ref]$parsedDuration) }
+$name = [string]$Application.Name
+if ([string]::IsNullOrWhiteSpace($name)) { $name = [string]$Application.PackageId }
+
+return [PSCustomObject]@{
+    Name              = $name
+    PackageId         = [string]$Application.PackageId
+    Success           = $Success
+    ExitCode          = $exitCodeValue
+    DurationMs        = [Math]::Max([long]0, $parsedDuration)
+    ErrorMessage      = [string]$ErrorMessage
+    Status            = if ($Success) { 'Success' } else { 'Failed' }
+    UpdatedAtUtc      = [datetime]::UtcNow.ToString('o')
+    TargetFingerprint = $TargetFingerprint
+}
+
+}
+
 function Save-ConsoleCheckpointState {
     [CmdletBinding()]
     param(
@@ -660,12 +701,28 @@ if ($selectionHints.Count -eq 0) {
 
 $sortedCandidates = @($candidates.Values | Sort-Object Name, PackageId)
 
+# The request as the user stated it. Plan identity is derived from this, not from the resolved
+# candidates, whose live state (and, for updates-only, membership) changes as packages are applied.
+$jsonSelector = ''
+if (-not [string]::IsNullOrWhiteSpace($InputJsonPath)) {
+    try { $jsonSelector = [System.IO.Path]::GetFullPath($InputJsonPath).ToLowerInvariant() }
+    catch { $jsonSelector = $InputJsonPath.Trim().ToLowerInvariant() }
+}
+$selectors = [PSCustomObject]@{
+    PackageIds  = @($PackageIds | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique)
+    SearchTerm  = ([string]$SearchTerm).Trim().ToLowerInvariant()
+    JsonPath    = $jsonSelector
+    UpdatesOnly = [bool]$UpdatesOnly
+}
+
 return [PSCustomObject]@{
     Applications       = $sortedCandidates
     UnresolvedPackageIds = @($unresolvedPackageIds | Sort-Object -Unique)
     Errors              = @($errors)
     Warnings           = @($warnings)
     SelectionHints     = @($selectionHints)
+    Selectors          = $selectors
     Ring               = "All"
     RingPercent        = 100
     RingExcluded       = @()
@@ -814,6 +871,7 @@ return [PSCustomObject]@{
     Errors              = @($TargetSet.Errors)
     Warnings           = @($TargetSet.Warnings)
     SelectionHints     = @($TargetSet.SelectionHints + "ring-$($Ring.ToLowerInvariant())")
+    Selectors          = $TargetSet.Selectors
     Ring               = $Ring
     RingPercent        = $targetPercent
     RingExcluded       = @($excluded)
@@ -821,13 +879,54 @@ return [PSCustomObject]@{
 
 }
 
+function ConvertTo-ConsoleFingerprintHash {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+}
+finally {
+    $sha.Dispose()
+}
+return ([System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
+
+}
+
+function ConvertTo-ConsoleCanonicalField {
+    # name=<length>:<value> per field. Length-prefixing makes the encoding unambiguous for free-form
+    # values and, unlike ConvertTo-Json (which escapes < > & ' only on Windows PowerShell), yields
+    # identical text on every runtime, so a checkpoint written by one can be resumed by the other.
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [AllowNull()][AllowEmptyCollection()]$Value
+    )
+
+$parts = foreach ($item in @($Value)) {
+    $text = if ($item -is [bool]) { if ($item) { 'true' } else { 'false' } } else { [string]$item }
+    "$($text.Length):$text"
+}
+return "$Name=" + (@($parts) -join ',')
+
+}
+
 <#
 .SYNOPSIS
-    Generates a SHA256 fingerprint for a deployment plan.
+    Generates the plan identifier: a SHA256 fingerprint of the deployment request.
 .DESCRIPTION
-    Creates a deterministic hash of the operation type, ring settings, selection hints,
-    unresolved package IDs, and application details. Used as a unique plan identifier
-    for checkpoint tracking.
+    Hashes what was asked for -- operation, ring, ring percentage, selector kinds and the selector
+    values (package IDs, search term, JSON list, updates-only) -- and deliberately not the live
+    package state. Applying packages changes exactly that state (and, for updates-only, which
+    packages are selected), so a state-based identifier made -ConsoleResume refuse every
+    checkpoint after a partial apply. Whether a recorded success may be reused is decided per
+    package from Get-ConsoleApplicationTargetFingerprint instead.
+
+    Target sets built without Selectors (callers other than Get-ConsoleTargetApplications) fall
+    back to the identities of the requested packages, still excluding their state.
 .PARAMETER OperationType
     The operation type - "Install" or "Uninstall".
 .PARAMETER TargetSet
@@ -849,56 +948,85 @@ foreach ($hint in @($TargetSet.SelectionHints | Sort-Object)) {
     $lines.Add("hint=$hint")
 }
 
-foreach ($missingPackageId in @($TargetSet.UnresolvedPackageIds | Sort-Object)) {
-    $lines.Add("unresolved=$missingPackageId")
+$selectors = $null
+if ($TargetSet.PSObject.Properties['Selectors']) { $selectors = $TargetSet.Selectors }
+if ($selectors) {
+    $lines.Add((ConvertTo-ConsoleCanonicalField -Name 'packageIds' -Value @(
+        $selectors.PackageIds | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } |
+            ForEach-Object { ([string]$_).Trim().ToLowerInvariant() } | Sort-Object -Unique)))
+    $lines.Add((ConvertTo-ConsoleCanonicalField -Name 'searchTerm' -Value ([string]$selectors.SearchTerm).Trim().ToLowerInvariant()))
+    $lines.Add((ConvertTo-ConsoleCanonicalField -Name 'jsonPath' -Value ([string]$selectors.JsonPath).Trim().ToLowerInvariant()))
+    $lines.Add((ConvertTo-ConsoleCanonicalField -Name 'updatesOnly' -Value ([bool]$selectors.UpdatesOnly)))
+}
+else {
+    $identities = @(@($TargetSet.Applications | ForEach-Object { [string]$_.PackageId }) + @($TargetSet.UnresolvedPackageIds)) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object { $_.Trim().ToLowerInvariant() } | Sort-Object -Unique
+    foreach ($identity in $identities) {
+        $lines.Add("target=$identity")
+    }
 }
 
-$normalizeFingerprintValue = {
+return (ConvertTo-ConsoleFingerprintHash -Text ($lines -join "`n"))
+
+}
+
+<#
+.SYNOPSIS
+    Fingerprints one package's live state and effective pin for checkpoint reuse.
+.DESCRIPTION
+    A checkpoint records this value, computed just before the package was applied. On resume a
+    recorded success is reused only while the live value still matches: any external change --
+    a newer update, a new pin, a changed desired version or source, an uninstall -- makes the
+    package eligible for re-evaluation instead of being skipped on stale evidence. A match after a
+    success means winget still reports the same pending work (an upgrade loop or a lagging
+    inventory), and running it again would only repeat the same operation.
+.PARAMETER OperationType
+    The operation type - "Install" or "Uninstall".
+.PARAMETER Application
+    The application whose state is fingerprinted.
+#>
+function Get-ConsoleApplicationTargetFingerprint {
+    [CmdletBinding()]
+    [OutputType([System.String])]
+    param(
+        [Parameter(Mandatory)][ValidateSet("Install", "Uninstall")][string]$OperationType,
+        [Parameter(Mandatory)]$Application
+    )
+
+$normalize = {
     param($Value)
     $text = [string]$Value
     if ([string]::IsNullOrWhiteSpace($text)) { return '' }
     return $text.Trim().ToLowerInvariant()
 }
 
-foreach ($app in @($TargetSet.Applications | Sort-Object PackageId, Name)) {
-    $packageId = ([string]$app.PackageId).Trim().ToLowerInvariant()
-    $registryPinVersion = ''
-    if ($Script:State -and $Script:State.PinRegistry) {
-        foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
-            if ([string]$pinKey -eq [string]$app.PackageId) {
-                $registryPinVersion = & $normalizeFingerprintValue $Script:State.PinRegistry[$pinKey]
-                break
-            }
+$registryPinVersion = ''
+if ($Script:State -and $Script:State.PinRegistry) {
+    foreach ($pinKey in @($Script:State.PinRegistry.Keys)) {
+        if ([string]$pinKey -eq [string]$Application.PackageId) {
+            $registryPinVersion = & $normalize $Script:State.PinRegistry[$pinKey]
+            break
         }
     }
-
-    # A checkpoint success is only valid for the same live package state and effective pin.
-    # JSON framing avoids delimiter collisions between free-form versions and source values.
-    $appFingerprint = [ordered]@{
-        packageId          = $packageId
-        desiredVersion     = & $normalizeFingerprintValue $app.DesiredVersion
-        pinnedVersion      = & $normalizeFingerprintValue $app.PinnedVersion
-        source             = & $normalizeFingerprintValue $app.Source
-        isInstalled        = [bool]$app.IsInstalled
-        currentVersion     = & $normalizeFingerprintValue $app.CurrentVersion
-        hasUpdate          = [bool]$app.HasUpdate
-        availableVersion   = & $normalizeFingerprintValue $app.AvailableVersion
-        registryPinVersion = $registryPinVersion
-    }
-    $lines.Add(($appFingerprint | ConvertTo-Json -Compress))
 }
 
-$materialized = $lines -join "`n"
-$bytes = [System.Text.Encoding]::UTF8.GetBytes($materialized)
-$sha = [System.Security.Cryptography.SHA256]::Create()
-try {
-    $hash = $sha.ComputeHash($bytes)
-}
-finally {
-    $sha.Dispose()
-}
+$pinnedVersion = ''
+if ($Application.PSObject.Properties['PinnedVersion']) { $pinnedVersion = & $normalize $Application.PinnedVersion }
 
-return ([System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
+$lines = @(
+    (ConvertTo-ConsoleCanonicalField -Name 'operation' -Value $OperationType)
+    (ConvertTo-ConsoleCanonicalField -Name 'packageId' -Value (& $normalize $Application.PackageId))
+    (ConvertTo-ConsoleCanonicalField -Name 'desiredVersion' -Value (& $normalize $Application.DesiredVersion))
+    (ConvertTo-ConsoleCanonicalField -Name 'pinnedVersion' -Value $pinnedVersion)
+    (ConvertTo-ConsoleCanonicalField -Name 'source' -Value (& $normalize $Application.Source))
+    (ConvertTo-ConsoleCanonicalField -Name 'isInstalled' -Value ([bool]$Application.IsInstalled))
+    (ConvertTo-ConsoleCanonicalField -Name 'currentVersion' -Value (& $normalize $Application.CurrentVersion))
+    (ConvertTo-ConsoleCanonicalField -Name 'hasUpdate' -Value ([bool]$Application.HasUpdate))
+    (ConvertTo-ConsoleCanonicalField -Name 'availableVersion' -Value (& $normalize $Application.AvailableVersion))
+    (ConvertTo-ConsoleCanonicalField -Name 'registryPinVersion' -Value $registryPinVersion)
+)
+return (ConvertTo-ConsoleFingerprintHash -Text ($lines -join "`n"))
 
 }
 
@@ -1274,15 +1402,29 @@ if ($ResumeFromCheckpoint) {
     $resumedFromCheckpoint = $true
 
     foreach ($checkpointResult in @($checkpointState.Results)) {
-        if ($checkpointResult.Success -eq $true -and (Test-ConsoleCheckpointResultFresh -Result $checkpointResult)) {
-            $successfulCheckpointPackages[$checkpointResult.PackageId] = $true
+        # Only a fresh success that recorded the package's pre-operation state can be reused; an
+        # entry without that fingerprint cannot prove it still applies, so the package runs again.
+        if ($checkpointResult.Success -eq $true -and (Test-ConsoleCheckpointResultFresh -Result $checkpointResult) -and
+            $checkpointResult.PSObject.Properties['TargetFingerprint']) {
+            $successfulCheckpointPackages[$checkpointResult.PackageId] = [string]$checkpointResult.TargetFingerprint
         }
     }
 }
 
+# Fingerprint every eligible package before anything runs: the checkpoint records the state a
+# success was achieved from, and the skip test below compares against the same snapshot.
+$targetFingerprints = @{}
+foreach ($app in $eligibleApps) {
+    $targetFingerprints[$app.PackageId] = Get-ConsoleApplicationTargetFingerprint -OperationType $operationType -Application $app
+}
+
 $appsToExecute = [System.Collections.Generic.List[ApplicationInfo]]::new()
 foreach ($app in $eligibleApps) {
-    if ($successfulCheckpointPackages.ContainsKey($app.PackageId)) {
+    if ($successfulCheckpointPackages.ContainsKey($app.PackageId) -and
+        $successfulCheckpointPackages[$app.PackageId] -ne $targetFingerprints[$app.PackageId]) {
+        Write-LogMessage "Checkpoint success for $($app.PackageId) no longer matches its current state; it will run again." -Level Info
+    }
+    elseif ($successfulCheckpointPackages.ContainsKey($app.PackageId)) {
         $skippedFromCheckpointCount++
         $results.Add([PSCustomObject]@{
             Name                 = $app.Name
@@ -1337,8 +1479,10 @@ if (-not $blockedByPreflight) {
         if (-not (Confirm-DeploymentPreflight -PreflightResult $runPreflight -NonInteractive -ForceWarnings:$ConsoleForce)) {
             $blockedByPreflight = $true
         }
+    } elseif ($skippedFromCheckpointCount -gt 0) {
+        Write-LogMessage "Every eligible application already completed in the checkpoint; nothing left to apply." -Level Info
     } else {
-        Write-LogMessage "Apply requested, but no eligible applications were found in the plan." -Level Info
+        Write-LogMessage "Nothing to do: no application in the plan needs this operation." -Level Info
     }
 }
 
@@ -1388,16 +1532,9 @@ if (-not $blockedByPreflight) {
 
             $attemptedCount++
 
-            $checkpointEntry = [PSCustomObject]@{
-                Name         = $app.Name
-                PackageId    = $app.PackageId
-                Success      = $didSucceed
-                ExitCode     = $result.ExitCode
-                DurationMs   = $opStopwatch.ElapsedMilliseconds
-                ErrorMessage = $result.ErrorMessage
-                Status        = if ($didSucceed) { 'Success' } else { 'Failed' }
-                UpdatedAtUtc  = [datetime]::UtcNow.ToString('o')
-            }
+            $checkpointEntry = New-ConsoleCheckpointEntry -Application $app -Success $didSucceed `
+                -ExitCode $result.ExitCode -DurationMs $opStopwatch.ElapsedMilliseconds -ErrorMessage $result.ErrorMessage `
+                -TargetFingerprint $targetFingerprints[$app.PackageId]
 
             $previousCheckpointResults = @($checkpointState.Results | Where-Object { $_.PackageId -ne $app.PackageId })
             $checkpointState.Results = @($previousCheckpointResults + $checkpointEntry)
@@ -1494,9 +1631,11 @@ if (-not $blockedByPreflight) {
             }
         }
 
-        $wingetPath = (Get-Command winget.exe -ErrorAction SilentlyContinue).Source
+        # Same trusted resolver as every other winget call: an elevated apply must not launch
+        # whichever winget.exe comes first on PATH.
+        $wingetPath = Get-WinGetExecutablePath
         if ([string]::IsNullOrWhiteSpace($wingetPath)) {
-            throw "WinGet executable not found in PATH. Cannot execute parallel apply."
+            throw "A trusted WinGet executable was not found. Cannot execute parallel apply."
         }
         $installTimeout = Get-CommandTimeoutSeconds -TimeoutKey 'WinGetInstall' -FallbackSeconds 300
         $appsByPackageId = @{}
@@ -1627,16 +1766,9 @@ if (-not $blockedByPreflight) {
 
                 $attemptedCount++
 
-                $checkpointEntry = [PSCustomObject]@{
-                    Name         = $result.Name
-                    PackageId    = $result.PackageId
-                    Success      = $didSucceed
-                    ExitCode     = $result.ExitCode
-                    DurationMs   = $result.DurationMs
-                    ErrorMessage = $result.ErrorMessage
-                    Status        = if ($didSucceed) { 'Success' } else { 'Failed' }
-                    UpdatedAtUtc  = [datetime]::UtcNow.ToString('o')
-                }
+                $checkpointEntry = New-ConsoleCheckpointEntry -Application $app -Success $didSucceed `
+                    -ExitCode $result.ExitCode -DurationMs $result.DurationMs -ErrorMessage $result.ErrorMessage `
+                    -TargetFingerprint $targetFingerprints[$app.PackageId]
 
                 $previousCheckpointResults = @($checkpointState.Results | Where-Object { $_.PackageId -ne $result.PackageId })
                 $checkpointState.Results = @($previousCheckpointResults + $checkpointEntry)
@@ -1665,7 +1797,11 @@ if (-not $blockedByPreflight) {
     }
 }
 
-$applySucceeded = (-not $blockedByPreflight -and $failureCount -eq 0 -and ($attemptedCount -gt 0 -or $skippedFromCheckpointCount -gt 0))
+# Nothing eligible (e.g. -ConsoleUpdatesOnly when everything is current) means the requested state
+# already holds, so it succeeds; NothingToDo lets automation tell it apart from applied work.
+# Unresolved package IDs and failed searches are plan errors and set $blockedByPreflight above.
+$applySucceeded = (-not $blockedByPreflight -and $failureCount -eq 0)
+$nothingToDo = ($applySucceeded -and $attemptedCount -eq 0 -and $skippedFromCheckpointCount -eq 0)
 
 if ($applySucceeded) {
     Remove-ConsoleCheckpointState -CheckpointPath $resolvedCheckpointPath
@@ -1692,6 +1828,7 @@ return [PSCustomObject]@{
     SuccessCount         = $successCount
     FailureCount         = $failureCount
     Success              = $applySucceeded
+    NothingToDo          = $nothingToDo
     BlockedByPreflight   = $blockedByPreflight
     ResumedFromCheckpoint = $resumedFromCheckpoint
     CheckpointPath       = $resolvedCheckpointPath

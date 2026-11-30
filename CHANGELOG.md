@@ -4,6 +4,28 @@ All notable changes to WinGet Application Manager are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **`-ConsoleResume` works after a partial apply.** The plan ID now identifies the request (operation,
+  ring and the selector values: package IDs, search term, JSON list, updates-only) instead of the live
+  package state, which every successful install changes. Reusing a recorded success is decided per
+  package: each checkpoint entry stores a fingerprint of that package's state and pin taken just
+  before it ran, and a package is skipped on resume only while its live state still matches. Any
+  external change (newer update, new pin, changed desired version or source, uninstall) makes it run
+  again if it is still eligible, and an entry without a fingerprint is never trusted. Fingerprints
+  use a runtime-independent encoding, so a resume works across Windows PowerShell and PowerShell 7.
+  Checkpoints written by 1.0.0 cannot be resumed; rerun the apply without `-ConsoleResume`.
+- **A console apply with nothing to do succeeds** (exit code 0), for example `-ConsoleUpdatesOnly`
+  when everything is current. The apply report has a new `NothingToDo` flag so automation can tell a
+  no-op from applied work. Unresolved package IDs and failed searches still fail the apply.
+
+### Security
+
+- Parallel console apply (`-ConsoleParallelism` above 1) resolves winget through the same trusted
+  resolver as every other call, instead of taking the first `winget.exe` on `PATH`.
+
 ## [1.0.0] - 2026-11-27
 
 First tagged release. It contains the QA-audit fixes from October 2026, a broad security and

@@ -94,7 +94,7 @@ Write-ConsolePlanSummary -Plan `$plan
             Should -Invoke Invoke-WinGetCommand -Times 0 -Exactly
         }
 
-        It 'reports an apply with no attempted or resumed work as unsuccessful' {
+        It 'reports an apply with nothing eligible as a successful no-op' {
             $plan = [PSCustomObject]@{
                 OperationType = 'Install'
                 PlanId = 'empty-plan'
@@ -109,9 +109,32 @@ Write-ConsolePlanSummary -Plan `$plan
 
             $report = Invoke-ConsoleApplyPlan -PlanBundle $bundle -CheckpointPath (Join-Path $script:tmp 'empty-checkpoint.json')
 
+            # Everything requested is already in the desired state (e.g. -ConsoleUpdatesOnly with no
+            # updates): that is success, flagged so automation can tell it apart from real work.
             $report.AttemptedCount | Should -Be 0
             $report.PSObject.Properties['Success'] | Should -Not -BeNullOrEmpty
+            $report.Success | Should -BeTrue
+            $report.NothingToDo | Should -BeTrue
+        }
+
+        It 'still fails an apply whose requested package could not be resolved' {
+            $plan = [PSCustomObject]@{
+                OperationType = 'Install'
+                PlanId = 'unresolved-plan'
+                RequestedCount = 1
+                EligibleCount = 0
+                UnresolvedPackageIds = @('Missing.App')
+                Preflight = [PSCustomObject]@{ Passed = $true }
+            }
+            $bundle = [PSCustomObject]@{ Plan = $plan; EligibleApplications = @() }
+            Mock Test-IsElevatedSession { $true }
+            Mock Write-LogMessage {}
+
+            $report = Invoke-ConsoleApplyPlan -PlanBundle $bundle -CheckpointPath (Join-Path $script:tmp 'unresolved-checkpoint.json')
+
             $report.Success | Should -BeFalse
+            $report.BlockedByPreflight | Should -BeTrue
+            $report.NothingToDo | Should -BeFalse
         }
     }
 

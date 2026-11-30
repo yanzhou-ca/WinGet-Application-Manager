@@ -38,6 +38,8 @@ Describe 'Console parallel apply reliability' {
         Mock Save-ConsoleCheckpointState {}
         Mock Remove-ConsoleCheckpointState {}
         Mock Update-ApplicationDatabase {}
+        # Parallel apply resolves winget through the trusted resolver; jobs are mocked, never launched.
+        Mock Get-WinGetExecutablePath { 'C:\fake\winget.exe' }
         Mock Write-LogMessage {}
     }
 
